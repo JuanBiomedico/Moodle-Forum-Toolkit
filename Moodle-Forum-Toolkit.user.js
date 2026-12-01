@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle Forum Toolkit - Gestor y Consolidador de Foros
 // @namespace    moodle-forum-toolkit
-// @version      1.18.8
+// @version      1.18.9
 // @description  Herramientas docentes para foros, correo interno y apoyo a la calificación en Moodle, siempre bajo acción explícita del tutor.
 // @author       Juan Pablo Moreno Ortiz
 // @license      MIT
@@ -49,7 +49,7 @@
 
 if (window.frameElement?.dataset?.mftUploader === '1') return;
 
-const VERSION = '1.18.8';
+const VERSION = '1.18.9';
 const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 const AUTHOR = 'Juan Pablo Moreno Ortiz';
 const DONATION_KEY = '@moreno3666';
@@ -4575,27 +4575,38 @@ function rubricImportCriterionValue(record,model,type){
   const title=clean(model.title||'');
   const suffix=type==='score'?'Nota':'Observación';
   const short=type==='score'
-    ?['C'+n+' Nota','Criterio '+n+' Nota','Nota C'+n,'Nota criterio '+n]
-    :['C'+n+' Observación','Criterio '+n+' Observación','Observación C'+n,'C'+n+' Comentario','Comentario C'+n,'Comentario criterio '+n];
+    ?['C'+n+' Nota','Criterio '+n+' Nota','Nota C'+n,'Nota criterio '+n,'Puntaje C'+n,'Puntos C'+n,'C'+n+' Puntaje','C'+n+' Puntos','Criterio '+n+' Puntaje','Criterio '+n+' Puntos']
+    :['C'+n+' Observación','Criterio '+n+' Observación','Observación C'+n,'C'+n+' Comentario','Comentario C'+n,'Comentario criterio '+n,'Criterio '+n+' Comentario'];
   if(title)short.unshift(title+' '+suffix,suffix+' '+title);
 
   const direct=importedRecordValue(record,short);
   if(direct!=='')return direct;
 
-  // Compatibilidad con la hoja UNAD existente, p. ej.
-  // "C1 Estrategia /22", "C3 Verificación e interpretación /22", "C5 Comentario".
-  const prefix='c'+n+' ';
+  // Se admiten nombres de encabezados en cualquier posición, como:
+  // C1 Estrategia /22, Criterio 1 Puntaje, Puntaje C1, C1 Comentario.
+  // Nunca asociamos el total final como nota individual de un criterio.
+  const criterionRx=new RegExp('(?:^|\\s)(?:c\\s*'+n+'|criterio\\s*'+n+')(?:\\s|$)');
   for(const [key,value] of Object.entries(record||{})){
-    const header=normalizeCsvHeader(key);
-    if(!header.startsWith(prefix)||clean(value)==='')continue;
-    const isComment=/comentario|observacion|retroalimentacion/.test(header);
-    if(type==='remark'&&isComment)return clean(value);
+    const header=normalizeCsvHeader(key),raw=clean(value);
+    if(!criterionRx.test(header)||raw==='')continue;
+    const isComment=/comentario|observacion|retroalimentacion|feedback|justificacion/.test(header);
+    if(type==='remark'&&isComment)return raw;
     if(type==='score'&&!isComment){
-      const numeric=String(value).trim().replace(',','.');
-      if(/^-?\d+(?:\.\d+)?$/.test(numeric))return numeric;
+      const numeric=raw.replace(',','.');
+      if(/^-?\\d+(?:\\.\\d+)?$/.test(numeric))return numeric;
     }
   }
   return '';
+}
+
+function rubricImportCoverage(record,models=gradingCriterionModels()){
+  const scores=[],remarks=[];
+  for(const model of models){
+    if(rubricImportCriterionValue(record,model,'score')!=='')scores.push(model.index+1);
+    if(rubricImportCriterionValue(record,model,'remark')!=='')remarks.push(model.index+1);
+  }
+  const feedback=!!rubricImportFeedbackValue(record);
+  return {scores,remarks,feedback,total:scores.length+remarks.length+(feedback?1:0)};
 }
 
 function rubricImportFeedbackValue(record){
@@ -4697,6 +4708,9 @@ function createCompactGradingTemplate(statusTarget,options={}){
     }else if(state==='multiple'){
       importState.style.background='#fff3d6';importState.style.color='#865800';
       importState.textContent='⚠ Varias evaluaciones en '+label+' · ID Moodle: '+id+' · seleccione una antes de aplicar.';
+    }else if(state==='unmapped'){
+      importState.style.background='#fff0ed';importState.style.color=COLOR.red;
+      importState.textContent='⚠ Estudiante encontrado en '+label+', pero no se identificaron notas ni observaciones por encabezado.';
     }else{
       importState.style.background='#f2f4f7';importState.style.color='#555';
       importState.textContent='Sin CSV o Google Sheet precargado';
@@ -4782,6 +4796,8 @@ function createCompactGradingTemplate(statusTarget,options={}){
       ambiguousImport=candidates.length>1;
       const imported=candidates.length===1?candidates[0]
         :(ambiguousImport&&selectedImportIndex>=0?candidates[selectedImportIndex]||null:null);
+      const coverage=imported?rubricImportCoverage(imported,models):null;
+      const hasImportedContent=!!(coverage&&coverage.total>0);
       duplicateBox.style.display=ambiguousImport?'block':'none';
       if(ambiguousImport){
         duplicateSelect.innerHTML='';
@@ -4843,11 +4859,17 @@ function createCompactGradingTemplate(statusTarget,options={}){
       lastStudent=gradingStudentKey();
       recalc();
 
-      if(imported){
+      if(imported&&hasImportedContent){
         setImportState('found');
-        options.onImportLookupStatus?.('found',imported);
+        options.onImportLookupStatus?.('found',imported,coverage);
         statusTarget.style.color=COLOR.green;
-        statusTarget.textContent='✓ Plantilla construida directamente desde la fuente precargada para '+gradingStudentName()+'.';
+        statusTarget.textContent='✓ Datos importados para '+gradingStudentName()+': '+coverage.scores.length+' nota(s), '+coverage.remarks.length+' observación(es)'+(coverage.feedback?' y retroalimentación general.':'.');
+      }else if(imported){
+        setImportState('unmapped');
+        options.onImportLookupStatus?.('unmapped',imported,coverage);
+        statusTarget.style.color=COLOR.red;
+        const headers=Object.keys(imported).filter(k=>clean(imported[k])!=='');
+        statusTarget.textContent='⚠ Coincide el estudiante, pero ninguna columna de la evaluación pudo vincularse a la rúbrica. Encabezados con datos: '+headers.slice(0,16).join(' | ')+(headers.length>16?' …':'');
       }else if(ambiguousImport){
         setImportState('multiple');
         options.onImportLookupStatus?.('multiple',candidates);
@@ -4891,6 +4913,10 @@ function createCompactGradingTemplate(statusTarget,options={}){
   const applyCurrent=({saveNoDelivery=true}={})=>{
     if(ambiguousImport&&selectedImportIndex<0&&!noDeliveryMode)
       throw new Error('Hay varias evaluaciones del estudiante: seleccione una antes de aplicar.');
+    const matches=options.getImportedRecords?.()||[];
+    const imported=matches.length===1?matches[0]:(selectedImportIndex>=0?matches[selectedImportIndex]:null);
+    if(imported&&!noDeliveryMode&&rubricImportCoverage(imported).total===0)
+      throw new Error('El estudiante coincide, pero no se reconocen columnas de calificación ni observaciones. Revise los encabezados de la hoja.');
     let applied=0;
     for(const c of controls){
       const {model}=c;
@@ -5135,6 +5161,9 @@ function createGradingPanel(){
       }else if(state==='multiple'){
         importStatus.style.color=COLOR.orange;
         importStatus.textContent='⚠ Varias evaluaciones para ID Moodle '+id+'. Seleccione una en la plantilla resumida.';
+      }else if(state==='unmapped'){
+        importStatus.style.color=COLOR.red;
+        importStatus.textContent='⚠ ID Moodle '+id+' encontrado, pero no se reconocieron las columnas de evaluación. Revise los encabezados listados bajo la plantilla.';
       }
     },
     getNoDeliveryConfig:async()=>{
@@ -5198,8 +5227,9 @@ function createGradingPanel(){
       sheetUrl.value=dataset.sourceUrl||sheetUrl.value;
       const matched=findImportedGradingRecords(dataset.records);
       compactTemplate.mftRefreshImportedCurrent?.();
-      importStatus.style.color=matched.length===1?COLOR.green:COLOR.orange;
-      importStatus.textContent='✓ Google Sheet cargado: '+dataset.records.length+' registro(s).'+(matched.length>1?' Hay '+matched.length+' evaluaciones para el estudiante actual: seleccione una en la plantilla.':matched.length===1?' Estudiante encontrado y prellenado.':' El estudiante actual no aparece en la hoja.');
+      const coverage=matched.length===1?rubricImportCoverage(matched[0]):null;
+      importStatus.style.color=matched.length===1&&coverage?.total>0?COLOR.green:COLOR.orange;
+      importStatus.textContent='Google Sheet leído: '+dataset.records.length+' registro(s).'+(matched.length>1?' Hay '+matched.length+' evaluaciones para este estudiante: seleccione una.':matched.length===1?(coverage?.total>0?' Estudiante encontrado; '+coverage.scores.length+' notas y '+coverage.remarks.length+' observaciones reconocidas.':' Estudiante identificado, pero las columnas de calificación NO coinciden con la rúbrica. Consulte el diagnóstico en la plantilla.'):' Estudiante actual no encontrado.');
     }catch(error){
       compactTemplate.mftSetImportState?.('none');
       importStatus.style.color=COLOR.red;
@@ -5219,8 +5249,9 @@ function createGradingPanel(){
       saveGradingRubricImport({source:'csv',name:file.name,headers:parsed.headers,records:parsed.records,loadedAt:Date.now()});
       const matched=findImportedGradingRecords(parsed.records);
       compactTemplate.mftRefreshImportedCurrent?.();
-      importStatus.style.color=matched.length?COLOR.green:COLOR.orange;
-      importStatus.textContent='✓ '+parsed.records.length+' registro(s) cargados desde '+file.name+(matched.length>1?' · '+matched.length+' evaluaciones para el estudiante: seleccione una en la plantilla.':matched.length===1?' · estudiante encontrado y prellenado.':' · el estudiante actual no aparece en el archivo.');
+      const coverage=matched.length===1?rubricImportCoverage(matched[0]):null;
+      importStatus.style.color=matched.length===1&&coverage?.total>0?COLOR.green:COLOR.orange;
+      importStatus.textContent=parsed.records.length+' registro(s) cargados desde '+file.name+(matched.length>1?' · '+matched.length+' evaluaciones para el estudiante: seleccione una.':matched.length===1?(coverage?.total>0?' · '+coverage.scores.length+' notas y '+coverage.remarks.length+' observaciones reconocidas.':' · estudiante encontrado, pero las columnas de rúbrica no coinciden. Consulte diagnóstico.'):' · estudiante actual no encontrado.');
     }catch(error){
       importStatus.style.color=COLOR.red;importStatus.textContent='Error al cargar CSV: '+error.message;
     }
