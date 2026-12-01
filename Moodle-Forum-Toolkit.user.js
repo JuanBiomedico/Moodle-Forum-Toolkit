@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle Forum Toolkit - Gestor y Consolidador de Foros
 // @namespace    moodle-forum-toolkit
-// @version      1.18.7
+// @version      1.18.8
 // @description  Herramientas docentes para foros, correo interno y apoyo a la calificación en Moodle, siempre bajo acción explícita del tutor.
 // @author       Juan Pablo Moreno Ortiz
 // @license      MIT
@@ -49,7 +49,7 @@
 
 if (window.frameElement?.dataset?.mftUploader === '1') return;
 
-const VERSION = '1.18.7';
+const VERSION = '1.18.8';
 const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 const AUTHOR = 'Juan Pablo Moreno Ortiz';
 const DONATION_KEY = '@moreno3666';
@@ -4535,20 +4535,39 @@ function currentGradingStudentId(){
   try{return new URL(location.href).searchParams.get('userid')||'';}catch{return '';}
 }
 
-function findImportedGradingRecord(records){
+function findImportedGradingRecords(records){
   const userId=currentGradingStudentId();
   const studentName=normName(gradingStudentName());
   if(userId){
-    const byId=(records||[]).find(record=>{
+    const byId=(records||[]).filter(record=>{
       const value=importedRecordValue(record,['ID Moodle','Moodle ID','userid','ID']);
-      return value&&String(value)===String(userId);
+      return value&&String(value).trim()===String(userId).trim();
     });
-    if(byId)return byId;
+    if(byId.length)return byId;
+    // No asociar por nombre cuando el archivo ya contiene identificadores Moodle.
+    const hasIds=(records||[]).some(record=>importedRecordValue(record,['ID Moodle','Moodle ID','userid','ID'])!=='');
+    if(hasIds)return [];
   }
-  return (records||[]).find(record=>{
+  return (records||[]).filter(record=>{
     const value=importedRecordValue(record,['Nombre completo','Estudiante','Nombre','Nombre estudiante']);
     return value&&normName(value)===studentName;
-  })||null;
+  });
+}
+function findImportedGradingRecord(records){
+  const found=findImportedGradingRecords(records);
+  return found.length===1?found[0]:null;
+}
+function importedGradingRecordLabel(record,index){
+  const parts=['Evaluación '+(index+1)];
+  for(const fields of [
+    ['Actividad','Reto','Nombre de actividad'],
+    ['Situación','Estado','Estado de evaluación'],
+    ['Total final /100','Total final','Nota final','Total /100','Nota']
+  ]){
+    const value=importedRecordValue(record,fields);
+    if(value)parts.push(value.slice(0,65));
+  }
+  return parts.join(' · ');
 }
 
 function rubricImportCriterionValue(record,model,type){
@@ -4636,6 +4655,10 @@ function createCompactGradingTemplate(statusTarget,options={}){
   const summary=document.createElement('summary');summary.textContent='Plantilla resumida de criterios';summary.style.cssText='cursor:pointer;font-weight:700;color:#003057;';
   const importState=document.createElement('div');importState.style.cssText='font-size:12px;font-weight:700;line-height:1.35;margin:7px 0;padding:6px 8px;border-radius:5px;background:#f2f4f7;color:#555;';
   importState.textContent='Sin CSV o Google Sheet precargado';
+  const duplicateBox=document.createElement('div');duplicateBox.style.cssText='display:none;border:1px solid #e9bf67;background:#fff9e9;border-radius:6px;padding:8px;margin:7px 0;';
+  const duplicateLabel=document.createElement('label');duplicateLabel.textContent='Varias evaluaciones del mismo estudiante: seleccione cuál desea utilizar';duplicateLabel.style.cssText='display:block;font-size:12px;font-weight:700;margin-bottom:5px;';
+  const duplicateSelect=document.createElement('select');duplicateSelect.style.cssText='width:100%;padding:7px;box-sizing:border-box;font-size:12px;';
+  duplicateBox.append(duplicateLabel,duplicateSelect);
   const help=document.createElement('div');help.style.cssText='font-size:11px;color:#666;line-height:1.4;margin:7px 0;';help.textContent='Use estos mismos campos para cualquier calificación. “Prellenar No enviado” carga 0, observaciones y retroalimentación guardadas; luego puede editar antes de aplicar.';
   const list=document.createElement('div'),actions=document.createElement('div'),total=document.createElement('div');
   actions.style.cssText='display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;';
@@ -4650,9 +4673,10 @@ function createCompactGradingTemplate(statusTarget,options={}){
   for(const btn of [prefill,applyTop,applySaveTop])btn.style.cssText+='flex:1 1 110px;padding:8px;box-sizing:border-box;font-weight:700;';
   topActions.append(prefill,applyTop,applySaveTop);
   actions.append(apply,applySave);
-  details.append(summary,importState,help,topActions,list,total,feedbackBox,actions);
+  details.append(summary,importState,duplicateBox,help,topActions,list,total,feedbackBox,actions);
 
   let controls=[],lastStudent='',syncTimer=null,syncing=false,noDeliveryMode=false;
+  let importSelectionKey='',selectedImportIndex=-1,ambiguousImport=false;
   let feedbackHtmlBacking='',feedbackOriginalText='',feedbackDirty=false;
   feedback.addEventListener('input',()=>{feedbackDirty=true;});
 
@@ -4670,6 +4694,9 @@ function createCompactGradingTemplate(statusTarget,options={}){
     }else if(state==='notfound'){
       importState.style.background='#fff3e8';importState.style.color=COLOR.orange;
       importState.textContent='⚠ Estudiante no encontrado en '+label+' · ID Moodle: '+id;
+    }else if(state==='multiple'){
+      importState.style.background='#fff3d6';importState.style.color='#865800';
+      importState.textContent='⚠ Varias evaluaciones en '+label+' · ID Moodle: '+id+' · seleccione una antes de aplicar.';
     }else{
       importState.style.background='#f2f4f7';importState.style.color='#555';
       importState.textContent='Sin CSV o Google Sheet precargado';
@@ -4749,7 +4776,25 @@ function createCompactGradingTemplate(statusTarget,options={}){
       // Si existe registro en CSV/Google Sheet, NO se toman como base los
       // valores previos de Moodle al reconstruir la plantilla.
       const datasetAvailable=options.hasImportedDataset?.()===true;
-      const imported=datasetAvailable?options.getImportedRecord?.():null;
+      const candidates=datasetAvailable?(options.getImportedRecords?.()||[]):[];
+      const selectionKey=(options.getImportVersion?.()||'')+'::'+currentGradingStudentId()+'::'+normName(gradingStudentName());
+      if(selectionKey!==importSelectionKey){importSelectionKey=selectionKey;selectedImportIndex=-1;}
+      ambiguousImport=candidates.length>1;
+      const imported=candidates.length===1?candidates[0]
+        :(ambiguousImport&&selectedImportIndex>=0?candidates[selectedImportIndex]||null:null);
+      duplicateBox.style.display=ambiguousImport?'block':'none';
+      if(ambiguousImport){
+        duplicateSelect.innerHTML='';
+        const placeholder=document.createElement('option');
+        placeholder.value='';placeholder.textContent='— Seleccione la evaluación correcta —';
+        duplicateSelect.appendChild(placeholder);
+        candidates.forEach((record,index)=>{
+          const opt=document.createElement('option');opt.value=String(index);
+          opt.textContent=importedGradingRecordLabel(record,index);
+          duplicateSelect.appendChild(opt);
+        });
+        duplicateSelect.value=selectedImportIndex>=0?String(selectedImportIndex):'';
+      }
 
       if(datasetAvailable){
         setImportState('searching');
@@ -4769,7 +4814,7 @@ function createCompactGradingTemplate(statusTarget,options={}){
           scoreControl=document.createElement('input');scoreControl.type='number';scoreControl.step='any';scoreControl.min='0';
           if(Number.isFinite(model.maxScore))scoreControl.max=String(model.maxScore);
           const importedScore=imported?rubricImportCriterionValue(imported,model,'score'):'';
-          scoreControl.value=imported?(importedScore!==''?String(importedScore).replace(',','.'):''):(model.scoreInput.value||'');
+          scoreControl.value=imported?(importedScore!==''?String(importedScore).replace(',','.'):''):(ambiguousImport?'':(model.scoreInput.value||''));
           scoreControl.placeholder=Number.isFinite(model.maxScore)?('0 – '+model.maxScore):'Nota';
           scoreControl.style.cssText='width:100%;padding:5px;box-sizing:border-box;';
           scoreControl.addEventListener('input',recalc);
@@ -4778,19 +4823,19 @@ function createCompactGradingTemplate(statusTarget,options={}){
           const empty=document.createElement('option');empty.value='';empty.textContent='Seleccione nivel';scoreControl.appendChild(empty);
           for(const level of model.levels){
             const opt=document.createElement('option');opt.value=level.value;opt.textContent=(level.scoreText?level.scoreText+' · ':'')+level.label;scoreControl.appendChild(opt);
-            if(!imported&&level.radio.checked)scoreControl.value=level.value;
+            if(!imported&&!ambiguousImport&&level.radio.checked)scoreControl.value=level.value;
           }
         }else{
           scoreControl=document.createElement('input');scoreControl.disabled=true;scoreControl.placeholder='No editable';scoreControl.style.cssText='width:100%;padding:5px;box-sizing:border-box;';
         }
         const remarkLabel=document.createElement('span');remarkLabel.textContent='Observación';remarkLabel.style.cssText='font-size:11px;color:#555;padding-top:7px;';
         const remark=document.createElement('textarea');
-        remark.value=imported?rubricImportCriterionValue(imported,model,'remark'):(model.remarkInput?.value||'');
+        remark.value=imported?rubricImportCriterionValue(imported,model,'remark'):(ambiguousImport?'':(model.remarkInput?.value||''));
         remark.placeholder='Observación específica de este criterio';remark.style.cssText='width:100%;min-height:54px;padding:5px;box-sizing:border-box;';
         grid.append(scoreLabel,scoreControl,remarkLabel,remark);card.append(label,grid);list.appendChild(card);
         controls.push({model,input:scoreControl,remark,kind});
       }
-      feedback.value=imported?rubricImportFeedbackValue(imported):gradingFeedbackText();
+      feedback.value=imported?rubricImportFeedbackValue(imported):(ambiguousImport?'':gradingFeedbackText());
       feedbackHtmlBacking='';
       feedbackOriginalText=feedback.value;
       feedbackDirty=!!imported;
@@ -4803,12 +4848,22 @@ function createCompactGradingTemplate(statusTarget,options={}){
         options.onImportLookupStatus?.('found',imported);
         statusTarget.style.color=COLOR.green;
         statusTarget.textContent='✓ Plantilla construida directamente desde la fuente precargada para '+gradingStudentName()+'.';
+      }else if(ambiguousImport){
+        setImportState('multiple');
+        options.onImportLookupStatus?.('multiple',candidates);
+        statusTarget.style.color=COLOR.orange;
+        statusTarget.textContent='Se encontraron '+candidates.length+' evaluaciones. Seleccione una en la plantilla antes de aplicar notas.';
       }else if(datasetAvailable){
         setImportState('notfound');
         options.onImportLookupStatus?.('notfound');
       }
       return true;
     }finally{syncing=false;}
+  };
+
+  duplicateSelect.onchange=()=>{
+    selectedImportIndex=duplicateSelect.value===''?-1:Number(duplicateSelect.value);
+    render();
   };
 
   const scheduleSync=(force=false)=>{
@@ -4834,6 +4889,8 @@ function createCompactGradingTemplate(statusTarget,options={}){
   };
 
   const applyCurrent=({saveNoDelivery=true}={})=>{
+    if(ambiguousImport&&selectedImportIndex<0&&!noDeliveryMode)
+      throw new Error('Hay varias evaluaciones del estudiante: seleccione una antes de aplicar.');
     let applied=0;
     for(const c of controls){
       const {model}=c;
@@ -4954,10 +5011,15 @@ function createCompactGradingTemplate(statusTarget,options={}){
   details.mftApplyCurrent=applyCurrent;
   details.mftFillFromImport=fillFromImport;
   details.mftSetImportState=setImportState;
+  details.mftRefreshImportedCurrent=()=>{
+    importSelectionKey='';selectedImportIndex=-1;
+    return render();
+  };
   details.mftReloadImportedCurrent=()=>{
-    const imported=options.getImportedRecord?.();
-    if(!imported)return false;
     if(!controls.length&&!render())return false;
+    const candidates=options.getImportedRecords?.()||[];
+    const imported=candidates.length===1?candidates[0]:(selectedImportIndex>=0?candidates[selectedImportIndex]:null);
+    if(!imported)return false;
     return fillFromImport(imported);
   };
 
@@ -5051,9 +5113,13 @@ function createGradingPanel(){
       return !!(dataset&&Array.isArray(dataset.records)&&dataset.records.length);
     },
     getImportSource:()=>readGradingRubricImport()?.source||'csv',
-    getImportedRecord:()=>{
+    getImportedRecords:()=>{
       const dataset=readGradingRubricImport();
-      return dataset?findImportedGradingRecord(dataset.records):null;
+      return dataset?findImportedGradingRecords(dataset.records):[];
+    },
+    getImportVersion:()=>{
+      const dataset=readGradingRubricImport();
+      return String(dataset?.loadedAt||'');
     },
     onImportLookupStatus:(state)=>{
       const id=currentGradingStudentId()||'no disponible';
@@ -5066,6 +5132,9 @@ function createGradingPanel(){
       }else if(state==='notfound'){
         importStatus.style.color=COLOR.orange;
         importStatus.textContent='⚠ Estudiante no encontrado en la fuente precargada. ID Moodle: '+id+'.';
+      }else if(state==='multiple'){
+        importStatus.style.color=COLOR.orange;
+        importStatus.textContent='⚠ Varias evaluaciones para ID Moodle '+id+'. Seleccione una en la plantilla resumida.';
       }
     },
     getNoDeliveryConfig:async()=>{
@@ -5091,7 +5160,14 @@ function createGradingPanel(){
       importStatus.textContent='No hay CSV ni Google Sheet precargado para esta actividad.';
       return;
     }
-    const matched=findImportedGradingRecord(dataset.records);
+    const matches=findImportedGradingRecords(dataset.records);
+    if(matches.length>1){
+      compactTemplate.mftRefreshImportedCurrent?.();
+      importStatus.style.color=COLOR.orange;
+      importStatus.textContent='Hay '+matches.length+' evaluaciones. Seleccione una en la plantilla resumida.';
+      return;
+    }
+    const matched=matches[0]||null;
     if(!matched){
       compactTemplate.mftSetImportState?.('notfound');
       importStatus.style.color=COLOR.red;
@@ -5107,6 +5183,7 @@ function createGradingPanel(){
   };
   clearImport.onclick=()=>{
     clearGradingRubricImport();
+    compactTemplate.mftRefreshImportedCurrent?.();
     compactTemplate.mftSetImportState?.('none');
     importStatus.style.color='#555';
     importStatus.textContent='Fuente retirada. La rúbrica ya no se prellenará automáticamente.';
@@ -5119,11 +5196,10 @@ function createGradingPanel(){
     try{
       const dataset=await loadGoogleSheetRubricImport(sheetUrl.value);
       sheetUrl.value=dataset.sourceUrl||sheetUrl.value;
-      const matched=findImportedGradingRecord(dataset.records);
-      compactTemplate.mftSetImportState?.(matched?'found':'notfound');
-      if(matched)compactTemplate.mftFillFromImport?.(matched);
-      importStatus.style.color=matched?COLOR.green:COLOR.orange;
-      importStatus.textContent='✓ Google Sheet cargado: '+dataset.records.length+' estudiante(s).'+(matched?' Estudiante actual encontrado y prellenado.':' El estudiante actual no aparece en la hoja.');
+      const matched=findImportedGradingRecords(dataset.records);
+      compactTemplate.mftRefreshImportedCurrent?.();
+      importStatus.style.color=matched.length===1?COLOR.green:COLOR.orange;
+      importStatus.textContent='✓ Google Sheet cargado: '+dataset.records.length+' registro(s).'+(matched.length>1?' Hay '+matched.length+' evaluaciones para el estudiante actual: seleccione una en la plantilla.':matched.length===1?' Estudiante encontrado y prellenado.':' El estudiante actual no aparece en la hoja.');
     }catch(error){
       compactTemplate.mftSetImportState?.('none');
       importStatus.style.color=COLOR.red;
@@ -5141,11 +5217,10 @@ function createGradingPanel(){
       const parsed=parseCsvRows(text);
       if(!parsed.headers.length||!parsed.records.length)throw new Error('El CSV no contiene encabezados y estudiantes.');
       saveGradingRubricImport({source:'csv',name:file.name,headers:parsed.headers,records:parsed.records,loadedAt:Date.now()});
-      const matched=findImportedGradingRecord(parsed.records);
-      compactTemplate.mftSetImportState?.(matched?'found':'notfound');
-      if(matched)compactTemplate.mftFillFromImport?.(matched);
-      importStatus.style.color=COLOR.green;
-      importStatus.textContent='✓ '+parsed.records.length+' estudiante(s) cargados desde '+file.name+(matched?' · estudiante actual encontrado y prellenado.':' · el estudiante actual no aparece en el archivo.');
+      const matched=findImportedGradingRecords(parsed.records);
+      compactTemplate.mftRefreshImportedCurrent?.();
+      importStatus.style.color=matched.length?COLOR.green:COLOR.orange;
+      importStatus.textContent='✓ '+parsed.records.length+' registro(s) cargados desde '+file.name+(matched.length>1?' · '+matched.length+' evaluaciones para el estudiante: seleccione una en la plantilla.':matched.length===1?' · estudiante encontrado y prellenado.':' · el estudiante actual no aparece en el archivo.');
     }catch(error){
       importStatus.style.color=COLOR.red;importStatus.textContent='Error al cargar CSV: '+error.message;
     }
