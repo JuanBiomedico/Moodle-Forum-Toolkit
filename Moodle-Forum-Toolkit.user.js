@@ -4939,7 +4939,8 @@ function createCompactGradingTemplate(statusTarget,options={}){
     if(imported&&!noDeliveryMode){
       const coverage=rubricImportCoverage(imported);
       if(coverage.total===0)throw new Error('El estudiante coincide, pero no se reconocen columnas de calificación ni observaciones. Revise los encabezados.');
-      if(coverage.missingScores.length)throw new Error('Faltan puntajes importados en C'+coverage.missingScores.join(', C')+'. No se aplicarán datos incompletos automáticamente.');
+      // La validación final de applyCurrent comprueba las notas introducidas en los controles.
+      // No bloquear si el tutor completó manualmente un puntaje ausente en la fuente.
     }
     let applied=0;
     for(const c of controls){
