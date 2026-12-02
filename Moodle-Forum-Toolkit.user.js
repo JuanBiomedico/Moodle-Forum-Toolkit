@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle Forum Toolkit - Gestor y Consolidador de Foros
 // @namespace    moodle-forum-toolkit
-// @version      1.18.11
+// @version      1.18.12
 // @description  Herramientas docentes para foros, correo interno y apoyo a la calificación en Moodle, siempre bajo acción explícita del tutor.
 // @author       Juan Pablo Moreno Ortiz
 // @license      MIT
@@ -49,7 +49,7 @@
 
 if (window.frameElement?.dataset?.mftUploader === '1') return;
 
-const VERSION = '1.18.11';
+const VERSION = '1.18.12';
 const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 const AUTHOR = 'Juan Pablo Moreno Ortiz';
 const DONATION_KEY = '@moreno3666';
@@ -4437,7 +4437,7 @@ function googleSheetExportInfo(value){
     gid=hm?.[1]||'';
   }
   const base='https://docs.google.com/spreadsheets/d/'+encodeURIComponent(spreadsheetId);
-  const gvizUrl=base+'/gviz/tq?tqx=out:csv'+(gid?'&gid='+encodeURIComponent(gid):'');
+  const gvizUrl=base+'/gviz/tq?tqx=out:csv&headers=1'+(gid?'&gid='+encodeURIComponent(gid):'');
   const exportUrl=base+'/export?format=csv'+(gid?'&gid='+encodeURIComponent(gid):'');
   return {spreadsheetId,gid,gvizUrl,exportUrl,sourceUrl:raw};
 }
@@ -4476,7 +4476,7 @@ function gmRequestText(url){
 async function loadGoogleSheetRubricImport(url){
   const info=googleSheetExportInfo(url);
   let text='',lastError=null,usedUrl='';
-  for(const candidate of [info.gvizUrl,info.exportUrl]){
+  for(const candidate of [info.exportUrl,info.gvizUrl]){
     try{
       text=await gmRequestText(candidate);
       usedUrl=candidate;
@@ -4535,38 +4535,47 @@ function currentGradingStudentId(){
   try{return new URL(location.href).searchParams.get('userid')||'';}catch{return '';}
 }
 
-function findImportedGradingRecords(records){
-  const userId=currentGradingStudentId();
-  const studentName=normName(gradingStudentName());
-  if(userId){
-    const byId=(records||[]).filter(record=>{
-      const value=importedRecordValue(record,['ID Moodle','Moodle ID','userid','ID']);
-      return value&&String(value).trim()===String(userId).trim();
-    });
-    if(byId.length)return byId;
-    // No asociar por nombre cuando el archivo ya contiene identificadores Moodle.
-    const hasIds=(records||[]).some(record=>importedRecordValue(record,['ID Moodle','Moodle ID','userid','ID'])!=='');
-    if(hasIds)return [];
-  }
-  return (records||[]).filter(record=>{
-    const value=importedRecordValue(record,['Nombre completo','Estudiante','Nombre','Nombre estudiante']);
-    return value&&normName(value)===studentName;
-  });
+function canonicalImportedMoodleId(value){
+  let raw=clean(value);
+  if(/^\d{1,3}(?:[., ]\d{3})+$/.test(raw))raw=raw.replace(/[., ]/g,'');
+  else if(/^\d+[.,]0+$/.test(raw))raw=raw.replace(/[.,]0+$/,'');
+  return /^\d+$/.test(raw)?raw.replace(/^0+(?=\d)/,''):'';
 }
-function findImportedGradingRecord(records){
-  const found=findImportedGradingRecords(records);
-  return found.length===1?found[0]:null;
+function importedMoodleId(record){
+  return importedRecordValue(record,['ID Moodle','Moodle ID','userid','ID']);
+}
+function findImportedGradingRecords(records){
+  const all=records||[];
+  const userId=canonicalImportedMoodleId(currentGradingStudentId());
+  const studentName=normName(gradingStudentName());
+  const sameName=record=>!!studentName&&studentName!=='EL ESTUDIANTE ACTUAL'&&normName(importedRecordValue(record,['Nombre completo','Estudiante','Nombre','Nombre estudiante']))===studentName;
+  const hasIds=all.some(record=>!!importedMoodleId(record));
+  if(userId){
+    const byId=all.filter(record=>canonicalImportedMoodleId(importedMoodleId(record))===userId);
+    if(byId.length){
+      return all.filter(record=>canonicalImportedMoodleId(importedMoodleId(record))===userId||(!importedMoodleId(record)&&sameName(record)));
+    }
+  }
+  if(hasIds)return [];
+  return all.filter(sameName);
 }
 function importedGradingRecordLabel(record,index){
   const parts=['Evaluación '+(index+1)];
+  if(!importedMoodleId(record))parts.push('Sin ID Moodle: verificar identidad');
   for(const fields of [
     ['Actividad','Reto','Nombre de actividad'],
-    ['Situación','Estado','Estado de evaluación'],
-    ['Total final /100','Total final','Nota final','Total /100','Nota']
+    ['Intento','Entrega','Versión','Fecha de entrega'],
+    ['Estado de revisión','Situación','Estado','Estado de evaluación'],
+    ['Total final /100','Total final','Nota final','Total /100','Nota','Total'],
+    ['Nombre del archivo','Archivo']
   ]){
     const value=importedRecordValue(record,fields);
-    if(value)parts.push(value.slice(0,65));
+    if(value)parts.push(value.slice(0,75));
   }
+  const notes=Object.entries(record||{}).filter(([key,value])=>
+    /^(?:c\s*\d+|criterio\s*\d+)\s+(?:nota|puntaje|puntos)(?:\s|$)/.test(normalizeCsvHeader(key))&&clean(value)!==''
+  ).map(([key,value])=>clean(key)+': '+clean(value));
+  if(notes.length)parts.push(notes.slice(0,6).join(', '));
   return parts.join(' · ');
 }
 
@@ -4734,6 +4743,7 @@ function createCompactGradingTemplate(statusTarget,options={}){
 
   let controls=[],lastStudent='',syncTimer=null,syncing=false,noDeliveryMode=false;
   let importSelectionKey='',selectedImportIndex=-1,ambiguousImport=false;
+  const currentImportSelectionKey=()=>String(options.getImportVersion?.()||'')+'::'+(canonicalImportedMoodleId(currentGradingStudentId())||normName(gradingStudentName()));
   let feedbackHtmlBacking='',feedbackOriginalText='',feedbackDirty=false;
   feedback.addEventListener('input',()=>{feedbackDirty=true;});
 
@@ -4830,15 +4840,15 @@ function createCompactGradingTemplate(statusTarget,options={}){
     syncing=true;
     try{
       const models=gradingCriterionModels();
-      if(!models.length)return false;
 
       // Resolver primero la fuente autoritativa del estudiante actual.
       // Si existe registro en CSV/Google Sheet, NO se toman como base los
       // valores previos de Moodle al reconstruir la plantilla.
       const datasetAvailable=options.hasImportedDataset?.()===true;
       const candidates=datasetAvailable?(options.getImportedRecords?.()||[]):[];
-      const selectionKey=(options.getImportVersion?.()||'')+'::'+currentGradingStudentId()+'::'+normName(gradingStudentName());
-      if(selectionKey!==importSelectionKey){importSelectionKey=selectionKey;selectedImportIndex=-1;}
+      const selectionKey=currentImportSelectionKey();
+      const changedSelection=selectionKey!==importSelectionKey;
+      if(changedSelection){importSelectionKey=selectionKey;selectedImportIndex=-1;}
       ambiguousImport=candidates.length>1;
       const imported=candidates.length===1?candidates[0]
         :(ambiguousImport&&selectedImportIndex>=0?candidates[selectedImportIndex]||null:null);
@@ -4846,6 +4856,8 @@ function createCompactGradingTemplate(statusTarget,options={}){
       const hasImportedContent=!!(coverage&&coverage.total>0);
       duplicateBox.style.display=ambiguousImport?'block':'none';
       if(ambiguousImport){
+        if(changedSelection||selectedImportIndex<0)details.open=true;
+        duplicateLabel.textContent='Se encontraron '+candidates.length+' evaluaciones. Seleccione una para cargar notas y observaciones.';
         duplicateSelect.innerHTML='';
         const placeholder=document.createElement('option');
         placeholder.value='';placeholder.textContent='— Seleccione la evaluación correcta —';
@@ -4865,6 +4877,10 @@ function createCompactGradingTemplate(statusTarget,options={}){
         setImportState('none');
       }
 
+      if(!models.length){
+        if(ambiguousImport&&selectedImportIndex<0){setImportState('multiple');options.onImportLookupStatus?.('multiple',candidates);}
+        return false;
+      }
       list.innerHTML='';controls=[];
       for(const model of models){
         const card=document.createElement('div');card.style.cssText='padding:7px 0;border-top:1px solid #e1e4e8;';
@@ -4907,6 +4923,16 @@ function createCompactGradingTemplate(statusTarget,options={}){
             const opt=document.createElement('option');opt.value=level.value;opt.textContent=(level.scoreText?level.scoreText+' · ':'')+level.label;scoreControl.appendChild(opt);
             if(!imported&&!ambiguousImport&&level.radio.checked)scoreControl.value=level.value;
           }
+          if(imported){
+            const score=rubricImportCriterionValue(imported,model,'score');
+            if(score!==''){
+              const matches=model.levels.filter(level=>{
+                const m=String(level.scoreText||'').match(/-?\d+(?:[.,]\d+)?/);
+                return m&&Number(m[0].replace(',','.'))===Number(score);
+              });
+              if(matches.length===1)scoreControl.value=matches[0].value;
+            }
+          }
         }else{
           scoreControl=document.createElement('input');scoreControl.disabled=true;scoreControl.placeholder='No editable';scoreControl.style.cssText='width:100%;padding:5px;box-sizing:border-box;';
         }
@@ -4935,6 +4961,7 @@ function createCompactGradingTemplate(statusTarget,options={}){
 
       if(imported&&hasImportedContent){
         setImportState('found');
+        if(ambiguousImport)importState.textContent+=' · Evaluación '+(selectedImportIndex+1)+' de '+candidates.length+' seleccionada';
         options.onImportLookupStatus?.('found',imported,coverage);
         statusTarget.style.color=coverage.missingScores.length?COLOR.orange:COLOR.green;
         statusTarget.textContent='Datos importados para '+gradingStudentName()+': '+coverage.scores.length+' nota(s), '+coverage.remarks.length+' observación(es)'+(coverage.feedback?' y retroalimentación general.':'.')+
@@ -4959,6 +4986,7 @@ function createCompactGradingTemplate(statusTarget,options={}){
   };
 
   duplicateSelect.onchange=()=>{
+    if(currentImportSelectionKey()!==importSelectionKey){render();return;}
     selectedImportIndex=duplicateSelect.value===''?-1:Number(duplicateSelect.value);
     render();
   };
@@ -4986,9 +5014,11 @@ function createCompactGradingTemplate(statusTarget,options={}){
   };
 
   const applyCurrent=({saveNoDelivery=true}={})=>{
-    if(ambiguousImport&&selectedImportIndex<0&&!noDeliveryMode)
-      throw new Error('Hay varias evaluaciones del estudiante: seleccione una antes de aplicar.');
+    if(currentImportSelectionKey()!==importSelectionKey||gradingStudentKey()!==lastStudent)
+      throw new Error('El estudiante o la fuente cambió. Espere a que se actualice la plantilla.');
     const matches=options.getImportedRecords?.()||[];
+    if(matches.length>1&&(selectedImportIndex<0||selectedImportIndex>=matches.length)&&!noDeliveryMode)
+      throw new Error('Hay varias evaluaciones del estudiante: seleccione una antes de aplicar.');
     const imported=matches.length===1?matches[0]:(selectedImportIndex>=0?matches[selectedImportIndex]:null);
     if(imported&&!noDeliveryMode){
       const coverage=rubricImportCoverage(imported);
@@ -5118,14 +5148,16 @@ function createCompactGradingTemplate(statusTarget,options={}){
   details.mftSetImportState=setImportState;
   details.mftRefreshImportedCurrent=()=>{
     importSelectionKey='';selectedImportIndex=-1;
-    return render();
+    const ok=render();
+    if(!ok)scheduleSync(true);
+    return ok;
   };
   details.mftReloadImportedCurrent=()=>{
-    if(!controls.length&&!render())return false;
+    const ok=render();
+    if(!ok){scheduleSync(true);return false;}
     const candidates=options.getImportedRecords?.()||[];
     const imported=candidates.length===1?candidates[0]:(selectedImportIndex>=0?candidates[selectedImportIndex]:null);
-    if(!imported)return false;
-    return fillFromImport(imported);
+    return !!(imported&&rubricImportCoverage(imported).total);
   };
 
   const observer=new MutationObserver(()=>scheduleSync(false));
@@ -5226,20 +5258,21 @@ function createGradingPanel(){
       const dataset=readGradingRubricImport();
       return String(dataset?.loadedAt||'');
     },
-    onImportLookupStatus:(state)=>{
+    onImportLookupStatus:(state,record,coverage)=>{
       const id=currentGradingStudentId()||'no disponible';
       if(state==='searching'){
         importStatus.style.color='#555';
         importStatus.textContent='Buscando estudiante en la fuente precargada... ID Moodle: '+id;
       }else if(state==='found'){
-        importStatus.style.color=COLOR.green;
-        importStatus.textContent='✓ Estudiante encontrado en la fuente precargada. ID Moodle: '+id+' · datos cargados automáticamente.';
+        importStatus.style.color=coverage?.missingScores?.length?COLOR.orange:COLOR.green;
+        importStatus.textContent='Estudiante encontrado. ID Moodle: '+id+' · '+(coverage?.scores?.length||0)+' notas y '+(coverage?.remarks?.length||0)+' observaciones reconocidas.';
       }else if(state==='notfound'){
         importStatus.style.color=COLOR.orange;
         importStatus.textContent='⚠ Estudiante no encontrado en la fuente precargada. ID Moodle: '+id+'.';
       }else if(state==='multiple'){
         importStatus.style.color=COLOR.orange;
-        importStatus.textContent='⚠ Varias evaluaciones para ID Moodle '+id+'. Seleccione una en la plantilla resumida.';
+        compactTemplate.open=true;
+        importStatus.textContent='⚠ '+(Array.isArray(record)?record.length:'Varias')+' evaluaciones para ID Moodle '+id+'. Seleccione una en la plantilla resumida.';
       }else if(state==='unmapped'){
         importStatus.style.color=COLOR.red;
         importStatus.textContent='⚠ ID Moodle '+id+' encontrado, pero no se reconocieron las columnas de evaluación. Revise los encabezados listados bajo la plantilla.';
@@ -5270,9 +5303,10 @@ function createGradingPanel(){
     }
     const matches=findImportedGradingRecords(dataset.records);
     if(matches.length>1){
-      compactTemplate.mftRefreshImportedCurrent?.();
-      importStatus.style.color=COLOR.orange;
-      importStatus.textContent='Hay '+matches.length+' evaluaciones. Seleccione una en la plantilla resumida.';
+      compactTemplate.open=true;
+      const ok=compactTemplate.mftReloadImportedCurrent?.();
+      if(!ok){importStatus.style.color=COLOR.orange;
+        importStatus.textContent='Hay '+matches.length+' evaluaciones. Seleccione una en la plantilla resumida.';}
       return;
     }
     const matched=matches[0]||null;
