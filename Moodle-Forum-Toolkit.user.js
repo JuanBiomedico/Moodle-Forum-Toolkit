@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle Forum Toolkit - Gestor y Consolidador de Foros
 // @namespace    moodle-forum-toolkit
-// @version      1.18.10
+// @version      1.18.11
 // @description  Herramientas docentes para foros, correo interno y apoyo a la calificación en Moodle, siempre bajo acción explícita del tutor.
 // @author       Juan Pablo Moreno Ortiz
 // @license      MIT
@@ -49,7 +49,7 @@
 
 if (window.frameElement?.dataset?.mftUploader === '1') return;
 
-const VERSION = '1.18.10';
+const VERSION = '1.18.11';
 const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 const AUTHOR = 'Juan Pablo Moreno Ortiz';
 const DONATION_KEY = '@moreno3666';
@@ -4585,6 +4585,28 @@ function parseImportedRubricScore(value,model){
   return String(number);
 }
 
+function rubricImportScoreSource(record,model){
+  const n=model.index+1;
+  const entries=Object.entries(record||{});
+  // Priorizar el encabezado específico de rúbrica: C1 Nota /16, C1 Nota, etc.
+  const patterns=[
+    new RegExp('^c\\s*'+n+'\\s+(?:nota|puntaje|puntos|calificacion)(?:\\s|$)'),
+    new RegExp('^criterio\\s*'+n+'\\s+(?:nota|puntaje|puntos|calificacion)(?:\\s|$)'),
+    new RegExp('^(?:nota|puntaje|puntos|calificacion)\\s+(?:c\\s*'+n+'|criterio\\s*'+n+')(?:\\s|$)'),
+    new RegExp('^c\\s*'+n+'\\s+')
+  ];
+  const excluded=/comentario|observacion|retroalimentacion|feedback|justificacion/;
+  for(const pattern of patterns){
+    for(const [header,value] of entries){
+      const normalized=normalizeCsvHeader(header),raw=clean(value);
+      if(!pattern.test(normalized)||excluded.test(normalized)||!raw)continue;
+      const parsed=parseImportedRubricScore(raw,model);
+      if(parsed!=='')return {header,raw,score:parsed};
+    }
+  }
+  return null;
+}
+
 function rubricImportCriterionValue(record,model,type){
   const n=model.index+1;
   const title=clean(model.title||'');
@@ -4594,6 +4616,10 @@ function rubricImportCriterionValue(record,model,type){
     :['C'+n+' Observación','Criterio '+n+' Observación','Observación C'+n,'C'+n+' Comentario','Comentario C'+n,'Comentario criterio '+n,'Criterio '+n+' Comentario'];
   if(title)short.unshift(title+' '+suffix,suffix+' '+title);
 
+  if(type==='score'){
+    const source=rubricImportScoreSource(record,model);
+    if(source)return source.score;
+  }
   const direct=importedRecordValue(record,short);
   if(direct!==''){
     if(type==='remark')return direct;
@@ -4854,6 +4880,26 @@ function createCompactGradingTemplate(statusTarget,options={}){
           scoreControl.placeholder=Number.isFinite(model.maxScore)?('0 – '+model.maxScore):'Nota';
           scoreControl.style.cssText='width:100%;padding:5px;box-sizing:border-box;';
           scoreControl.addEventListener('input',recalc);
+          if(imported){
+            const source=rubricImportScoreSource(imported,model);
+            const trace=document.createElement('div');
+            trace.style.cssText='grid-column:2;font-size:10px;line-height:1.3;margin:-3px 0 4px;';
+            if(source){
+              trace.style.color=COLOR.green;
+              trace.textContent='Fuente: '+source.header+' = '+source.raw+' → nota '+source.score;
+            }else{
+              trace.style.color=COLOR.orange;
+              const candidates=Object.entries(imported).filter(([key])=>
+                new RegExp('^c\\s*'+(model.index+1)+'(?:\\s|$)').test(normalizeCsvHeader(key))||
+                new RegExp('^criterio\\s*'+(model.index+1)+'(?:\\s|$)').test(normalizeCsvHeader(key))
+              ).map(([key,val])=>key+' = '+clean(val)).slice(0,5);
+              trace.textContent='No se reconoció el puntaje. Campos C'+(model.index+1)+': '+(candidates.join(' | ')||'sin columnas relacionadas');
+            }
+            scoreControl.dataset.mftSourceHeader=source?.header||'';
+            scoreControl.dataset.mftSourceRaw=source?.raw||'';
+            scoreControl.dataset.mftSourceTrace=trace.textContent;
+            scoreControl.dataset.mftSourceValid=source?'1':'0';
+          }
         }else if(model.radios.length){
           kind='level';scoreControl=document.createElement('select');scoreControl.style.cssText='width:100%;padding:5px;box-sizing:border-box;';
           const empty=document.createElement('option');empty.value='';empty.textContent='Seleccione nivel';scoreControl.appendChild(empty);
@@ -4868,7 +4914,15 @@ function createCompactGradingTemplate(statusTarget,options={}){
         const remark=document.createElement('textarea');
         remark.value=imported?rubricImportCriterionValue(imported,model,'remark'):(ambiguousImport?'':(model.remarkInput?.value||''));
         remark.placeholder='Observación específica de este criterio';remark.style.cssText='width:100%;min-height:54px;padding:5px;box-sizing:border-box;';
-        grid.append(scoreLabel,scoreControl,remarkLabel,remark);card.append(label,grid);list.appendChild(card);
+        grid.append(scoreLabel,scoreControl);
+        if(scoreControl.dataset.mftSourceTrace){
+          const trace=document.createElement('div');
+          trace.style.cssText='grid-column:2;font-size:10px;line-height:1.3;margin:-3px 0 4px;';
+          trace.style.color=scoreControl.dataset.mftSourceValid==='1'?COLOR.green:COLOR.orange;
+          trace.textContent=scoreControl.dataset.mftSourceTrace;
+          grid.appendChild(trace);
+        }
+        grid.append(remarkLabel,remark);card.append(label,grid);list.appendChild(card);
         controls.push({model,input:scoreControl,remark,kind});
       }
       feedback.value=imported?rubricImportFeedbackValue(imported):(ambiguousImport?'':gradingFeedbackText());
