@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle Forum Toolkit - Gestor y Consolidador de Foros
 // @namespace    moodle-forum-toolkit
-// @version      1.18.9
+// @version      1.18.10
 // @description  Herramientas docentes para foros, correo interno y apoyo a la calificación en Moodle, siempre bajo acción explícita del tutor.
 // @author       Juan Pablo Moreno Ortiz
 // @license      MIT
@@ -49,7 +49,7 @@
 
 if (window.frameElement?.dataset?.mftUploader === '1') return;
 
-const VERSION = '1.18.9';
+const VERSION = '1.18.10';
 const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 const AUTHOR = 'Juan Pablo Moreno Ortiz';
 const DONATION_KEY = '@moreno3666';
@@ -4570,6 +4570,21 @@ function importedGradingRecordLabel(record,index){
   return parts.join(' · ');
 }
 
+function parseImportedRubricScore(value,model){
+  const raw=clean(value).replace(/\u00a0/g,' ').trim();
+  if(!raw)return '';
+  const normalized=raw.replace(',','.');
+  // Admitir «16», «16,0», «16/16», «16 de 16», «16 puntos».
+  const match=normalized.match(/^([+-]?\d+(?:\.\d+)?)\s*(?:(?:\/|de)\s*(\d+(?:\.\d+)?)\s*(?:puntos?|pts?)?|(?:puntos?|pts?))?\s*$/i);
+  if(!match)return '';
+  const number=Number(match[1]);
+  if(!Number.isFinite(number)||number<0)return '';
+  const max=Number.isFinite(model?.maxScore)?Number(model.maxScore):null;
+  if(max!==null&&number>max)return '';
+  if(match[2]&&max!==null&&Math.abs(Number(match[2])-max)>0.000001)return '';
+  return String(number);
+}
+
 function rubricImportCriterionValue(record,model,type){
   const n=model.index+1;
   const title=clean(model.title||'');
@@ -4580,7 +4595,11 @@ function rubricImportCriterionValue(record,model,type){
   if(title)short.unshift(title+' '+suffix,suffix+' '+title);
 
   const direct=importedRecordValue(record,short);
-  if(direct!=='')return direct;
+  if(direct!==''){
+    if(type==='remark')return direct;
+    const number=parseImportedRubricScore(direct,model);
+    if(number!=='')return number;
+  }
 
   // Se admiten nombres de encabezados en cualquier posición, como:
   // C1 Estrategia /22, Criterio 1 Puntaje, Puntaje C1, C1 Comentario.
@@ -4592,8 +4611,8 @@ function rubricImportCriterionValue(record,model,type){
     const isComment=/comentario|observacion|retroalimentacion|feedback|justificacion/.test(header);
     if(type==='remark'&&isComment)return raw;
     if(type==='score'&&!isComment){
-      const numeric=raw.replace(',','.');
-      if(/^-?\\d+(?:\\.\\d+)?$/.test(numeric))return numeric;
+      const number=parseImportedRubricScore(raw,model);
+      if(number!=='')return number;
     }
   }
   return '';
@@ -4606,7 +4625,8 @@ function rubricImportCoverage(record,models=gradingCriterionModels()){
     if(rubricImportCriterionValue(record,model,'remark')!=='')remarks.push(model.index+1);
   }
   const feedback=!!rubricImportFeedbackValue(record);
-  return {scores,remarks,feedback,total:scores.length+remarks.length+(feedback?1:0)};
+  const missingScores=models.filter(model=>!scores.includes(model.index+1)).map(model=>model.index+1);
+  return {scores,remarks,feedback,total:scores.length+remarks.length+(feedback?1:0),missingScores};
 }
 
 function rubricImportFeedbackValue(record){
@@ -4862,8 +4882,9 @@ function createCompactGradingTemplate(statusTarget,options={}){
       if(imported&&hasImportedContent){
         setImportState('found');
         options.onImportLookupStatus?.('found',imported,coverage);
-        statusTarget.style.color=COLOR.green;
-        statusTarget.textContent='✓ Datos importados para '+gradingStudentName()+': '+coverage.scores.length+' nota(s), '+coverage.remarks.length+' observación(es)'+(coverage.feedback?' y retroalimentación general.':'.');
+        statusTarget.style.color=coverage.missingScores.length?COLOR.orange:COLOR.green;
+        statusTarget.textContent='Datos importados para '+gradingStudentName()+': '+coverage.scores.length+' nota(s), '+coverage.remarks.length+' observación(es)'+(coverage.feedback?' y retroalimentación general.':'.')+
+          (coverage.missingScores.length?' Faltan puntajes en C'+coverage.missingScores.join(', C')+'. Verifique los encabezados y el formato de las celdas.':'');
       }else if(imported){
         setImportState('unmapped');
         options.onImportLookupStatus?.('unmapped',imported,coverage);
@@ -4915,8 +4936,11 @@ function createCompactGradingTemplate(statusTarget,options={}){
       throw new Error('Hay varias evaluaciones del estudiante: seleccione una antes de aplicar.');
     const matches=options.getImportedRecords?.()||[];
     const imported=matches.length===1?matches[0]:(selectedImportIndex>=0?matches[selectedImportIndex]:null);
-    if(imported&&!noDeliveryMode&&rubricImportCoverage(imported).total===0)
-      throw new Error('El estudiante coincide, pero no se reconocen columnas de calificación ni observaciones. Revise los encabezados de la hoja.');
+    if(imported&&!noDeliveryMode){
+      const coverage=rubricImportCoverage(imported);
+      if(coverage.total===0)throw new Error('El estudiante coincide, pero no se reconocen columnas de calificación ni observaciones. Revise los encabezados.');
+      if(coverage.missingScores.length)throw new Error('Faltan puntajes importados en C'+coverage.missingScores.join(', C')+'. No se aplicarán datos incompletos automáticamente.');
+    }
     let applied=0;
     for(const c of controls){
       const {model}=c;
@@ -5228,8 +5252,8 @@ function createGradingPanel(){
       const matched=findImportedGradingRecords(dataset.records);
       compactTemplate.mftRefreshImportedCurrent?.();
       const coverage=matched.length===1?rubricImportCoverage(matched[0]):null;
-      importStatus.style.color=matched.length===1&&coverage?.total>0?COLOR.green:COLOR.orange;
-      importStatus.textContent='Google Sheet leído: '+dataset.records.length+' registro(s).'+(matched.length>1?' Hay '+matched.length+' evaluaciones para este estudiante: seleccione una.':matched.length===1?(coverage?.total>0?' Estudiante encontrado; '+coverage.scores.length+' notas y '+coverage.remarks.length+' observaciones reconocidas.':' Estudiante identificado, pero las columnas de calificación NO coinciden con la rúbrica. Consulte el diagnóstico en la plantilla.'):' Estudiante actual no encontrado.');
+      importStatus.style.color=matched.length===1&&coverage?.total>0&&!coverage.missingScores.length?COLOR.green:COLOR.orange;
+      importStatus.textContent='Google Sheet leído: '+dataset.records.length+' registro(s).'+(matched.length>1?' Hay '+matched.length+' evaluaciones para este estudiante: seleccione una.':matched.length===1?(coverage?.total>0?' Estudiante encontrado; '+coverage.scores.length+' notas y '+coverage.remarks.length+' observaciones reconocidas.'+(coverage.missingScores.length?' Faltan notas C'+coverage.missingScores.join(', C')+'.':''):' Estudiante identificado, pero las columnas de calificación NO coinciden con la rúbrica. Consulte el diagnóstico en la plantilla.'):' Estudiante actual no encontrado.');
     }catch(error){
       compactTemplate.mftSetImportState?.('none');
       importStatus.style.color=COLOR.red;
@@ -5250,8 +5274,8 @@ function createGradingPanel(){
       const matched=findImportedGradingRecords(parsed.records);
       compactTemplate.mftRefreshImportedCurrent?.();
       const coverage=matched.length===1?rubricImportCoverage(matched[0]):null;
-      importStatus.style.color=matched.length===1&&coverage?.total>0?COLOR.green:COLOR.orange;
-      importStatus.textContent=parsed.records.length+' registro(s) cargados desde '+file.name+(matched.length>1?' · '+matched.length+' evaluaciones para el estudiante: seleccione una.':matched.length===1?(coverage?.total>0?' · '+coverage.scores.length+' notas y '+coverage.remarks.length+' observaciones reconocidas.':' · estudiante encontrado, pero las columnas de rúbrica no coinciden. Consulte diagnóstico.'):' · estudiante actual no encontrado.');
+      importStatus.style.color=matched.length===1&&coverage?.total>0&&!coverage.missingScores.length?COLOR.green:COLOR.orange;
+      importStatus.textContent=parsed.records.length+' registro(s) cargados desde '+file.name+(matched.length>1?' · '+matched.length+' evaluaciones para el estudiante: seleccione una.':matched.length===1?(coverage?.total>0?' · '+coverage.scores.length+' notas y '+coverage.remarks.length+' observaciones reconocidas.'+(coverage.missingScores.length?' Faltan notas C'+coverage.missingScores.join(', C')+'.':''):' · estudiante encontrado, pero las columnas de rúbrica no coinciden. Consulte diagnóstico.'):' · estudiante actual no encontrado.');
     }catch(error){
       importStatus.style.color=COLOR.red;importStatus.textContent='Error al cargar CSV: '+error.message;
     }
