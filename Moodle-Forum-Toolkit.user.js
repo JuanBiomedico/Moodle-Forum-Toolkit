@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle Forum Toolkit - Gestor y Consolidador de Foros
 // @namespace    moodle-forum-toolkit
-// @version      1.18.16
+// @version      1.18.17
 // @description  Herramientas docentes para foros, correo interno y apoyo a la calificación en Moodle, siempre bajo acción explícita del tutor.
 // @author       Juan Pablo Moreno Ortiz
 // @license      MIT
@@ -49,7 +49,7 @@
 
 if (window.frameElement?.dataset?.mftUploader === '1') return;
 
-const VERSION = '1.18.16';
+const VERSION = '1.18.17';
 const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 const AUTHOR = 'Juan Pablo Moreno Ortiz';
 const DONATION_KEY = '@moreno3666';
@@ -3681,7 +3681,10 @@ function openCentralGradingPanel(){
     alert('No hay actividades de calificación activas. Configure al menos una actividad primero.');
     return;
   }
-  window.open(gradingTableUrlForTarget(target,'all',0,'0'),'_blank','noopener');
+  const url=new URL(gradingTableUrlForTarget(target,'all',0,'0'));
+  // Preserve the separate working tab, but launch the centralizer automatically.
+  url.searchParams.set('mftdashboard','1');
+  window.open(url.href,'_blank','noopener');
 }
 
 
@@ -6009,7 +6012,11 @@ try{
   if(saiRoute()){createSaiNoPresentadoPanel();return;}
   
   if(gradingRoute()){createGradingPanel();return;}
-  if(gradingOverviewRoute()){createGradingOverviewPanel();return;}
+  if(gradingOverviewRoute()){
+    createGradingOverviewPanel();
+    if(new URL(location.href).searchParams.get('mftdashboard')==='1')createGradingDashboard();
+    return;
+  }
   if(/\/mod\/forum\/post\.php$/i.test(location.pathname)){insertPendingNativeReply();return;}
   
   /* ========================= Main panel ========================= */
