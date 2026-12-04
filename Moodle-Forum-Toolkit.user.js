@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle Forum Toolkit - Gestor y Consolidador de Foros
 // @namespace    moodle-forum-toolkit
-// @version      1.18.15
+// @version      1.18.16
 // @description  Herramientas docentes para foros, correo interno y apoyo a la calificación en Moodle, siempre bajo acción explícita del tutor.
 // @author       Juan Pablo Moreno Ortiz
 // @license      MIT
@@ -49,7 +49,7 @@
 
 if (window.frameElement?.dataset?.mftUploader === '1') return;
 
-const VERSION = '1.18.15';
+const VERSION = '1.18.16';
 const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 const AUTHOR = 'Juan Pablo Moreno Ortiz';
 const DONATION_KEY = '@moreno3666';
@@ -680,12 +680,15 @@ function showMailCenter(){
   const footer=document.createElement('div');footer.style.cssText='display:flex;gap:8px;align-items:center;padding-top:8px;';
   const prev=button('Anterior'),next=button('Siguiente'),pageLabel=document.createElement('span');footer.append(prev,pageLabel,next);
   box.append(head,note,counts,filters,selectionBar,status,list,footer);ov.appendChild(box);document.body.appendChild(ov);
-  let rows=[],courses=[],pageIndex=0,loading=false,writing=false,disposed=false;
+  let rows=[],courses=[],pageIndex=0,visiblePageRows=[],loading=false,writing=false,disposed=false;
   const errors=[],completeSent=new Set(),detailCache=new Map(),drafts=new Map(),uncertain=new Map(),confirmedReplies=new Map(),expanded=new Set();
   const rowKey=m=>m.courseId+':'+m.direction+':'+m.id;
   const selectedRead=new Set();
   const active=()=>!disposed&&ov.isConnected;
-  const setBusy=v=>{loading=v;refresh.disabled=v||writing;verify.disabled=v||writing;config.disabled=v||writing;bcc.disabled=v||writing;updateSelection();};
+  const setBusy=v=>{loading=v;refresh.disabled=v||writing;verify.disabled=v||writing;config.disabled=v||writing;bcc.disabled=v||writing;
+    for(const el of [courseFilter,folder,state,search])el.disabled=writing;
+    updateSelection();
+  };
   const say=(msg,error=false)=>{status.style.color=error?COLOR.red:'#555';status.textContent=msg;};
   const answerText=m=>m.direction==='sent'?'Enviado':m.answer==='answered'?'Con respuesta vinculada':m.answer==='pending'?'Sin respuesta localizada':'Sin verificar';
   const filtered=()=>rows.filter(m=>{
@@ -707,7 +710,7 @@ function showMailCenter(){
   const selectedRows=()=>rows.filter(m=>eligible(m)&&selectedRead.has(rowKey(m)));
   function updateSelection(){
     const data=filtered(),count=selectedRows().length,busy=loading||writing;
-    selectPage.disabled=busy||!data.slice(pageIndex*50,pageIndex*50+50).some(eligible);
+    selectPage.disabled=busy||!visiblePageRows.some(eligible);
     selectFiltered.disabled=busy||!data.some(eligible);
     clearSelected.disabled=busy||!selectedRead.size;
     markSelected.disabled=busy||!count;
@@ -731,9 +734,12 @@ function showMailCenter(){
       say(done+' correo(s) marcado(s) como leído(s).'+(failures.length?' '+failures.length+' sin confirmar; puede actualizar y reintentar:\n'+failures.join('\n'):' El estado de respuesta no se modificó.'),!!failures.length);
     }finally{writing=false;setBusy(loading);if(active())render();}
   }
-  selectPage.onclick=()=>{if(loading||writing)return;for(const m of filtered().slice(pageIndex*50,pageIndex*50+50).filter(eligible))selectedRead.add(rowKey(m));render();};
-  selectFiltered.onclick=()=>{if(loading||writing)return;for(const m of filtered().filter(eligible))selectedRead.add(rowKey(m));render();};
-  clearSelected.onclick=()=>{if(loading||writing)return;selectedRead.clear();render();};
+  selectPage.onclick=()=>{if(loading||writing)return;for(const m of visiblePageRows.filter(eligible))selectedRead.add(rowKey(m));syncVisibleSelection();updateSelection();};
+  selectFiltered.onclick=()=>{if(loading||writing)return;for(const m of filtered().filter(eligible))selectedRead.add(rowKey(m));syncVisibleSelection();updateSelection();};
+  clearSelected.onclick=()=>{if(loading||writing)return;selectedRead.clear();syncVisibleSelection();updateSelection();};
+  function syncVisibleSelection(){
+    for(const ck of list.querySelectorAll('[data-mft-mail-select]'))ck.checked=selectedRead.has(ck.dataset.mftMailSelect);
+  }
   markSelected.onclick=()=>markReadBatch(selectedRows(),true);
   const getDetail=async m=>{
     const key=rowKey(m);
@@ -747,7 +753,7 @@ function showMailCenter(){
       const a=linkButton('Adjunto: '+(clean(file.filename)||'Archivo'),url.href,COLOR.gray);a.style.margin='3px';host.appendChild(a);
     }
   };
-  async function fillDetail(m,host){
+  async function fillDetail(m,host,updateRow=()=>{}){
     const key=rowKey(m);host.textContent='Cargando contenido sin marcar como leído…';
     try{
       const detail=await getDetail(m);
@@ -776,6 +782,7 @@ function showMailCenter(){
         send.disabled=uncertain.has(key);
         if(uncertain.has(key))msg.textContent=uncertain.get(key);
         if(confirmedReplies.has(key)){
+          send.disabled=true;send.textContent='Respuesta enviada';msg.style.color=COLOR.green;
           msg.textContent='Respuesta confirmada en Enviados de Moodle. ID '+confirmedReplies.get(key).id+'. ';
           msg.appendChild(linkButton('Ver respuesta enviada',mailCenterNativeUrl(confirmedReplies.get(key),'sent'),COLOR.green));
         }
@@ -819,7 +826,18 @@ function showMailCenter(){
             let readWarning='';
             try{if(m.unread){await mailCenterMarkRead(m);selectedRead.delete(key);detailCache.delete(key);}}
             catch(e){readWarning=' No se pudo marcar el correo original como leído: '+e.message;}
-            say('Respuesta confirmada en Enviados · ID '+draftId+'.'+readWarning,!!readWarning);
+            msg.style.color=readWarning?COLOR.orange:COLOR.green;
+            msg.textContent='Respuesta enviada y confirmada en Enviados de Moodle. ID '+draftId+'.'+readWarning+' ';
+            msg.appendChild(linkButton('Ver respuesta enviada',mailCenterNativeUrl(sentRow,'sent'),COLOR.green));
+            send.disabled=true;
+            send.textContent='Respuesta enviada';
+            if(!m.unread)read.dataset.mftMailRead='done';
+            read.disabled=!m.unread;
+            // Update only this message and the counters. The current page is a
+            // snapshot: a newly read/answered message remains until the tutor
+            // changes filters, navigates pages or explicitly refreshes.
+            updateRow();
+            renderCounts();
           }catch(e){
             const warning=(sendStarted?'Envío no confirmado. No reenvíe sin comprobar Enviados. ':'No se completó la respuesta. ')+e.message;
             msg.textContent=warning;uncertain.set(key,warning);
@@ -830,13 +848,7 @@ function showMailCenter(){
             }
           }finally{
             writing=false;setBusy(loading);read.disabled=!m.unread;reply.disabled=false;
-            if(confirmed&&active()){
-              const previousScroll=list.scrollTop;
-              // Keep the verified original and exact sent ID visible even if
-              // an unread-only filter would otherwise remove the original.
-              if(state.value==='unread')state.value='all';
-              render();list.scrollTop=previousScroll;
-            }
+            if(confirmed)send.disabled=true;
           }
         };
         host.append(reply,send,read,msg);
@@ -847,27 +859,38 @@ function showMailCenter(){
     renderCounts();const data=filtered(),pages=Math.max(1,Math.ceil(data.length/50));pageIndex=Math.max(0,Math.min(pageIndex,pages-1));
     list.textContent='';pageLabel.textContent=(data.length?50*pageIndex+1:0)+'–'+Math.min(50*(pageIndex+1),data.length)+' de '+data.length+' · Página '+(pageIndex+1)+'/'+pages;
     prev.disabled=pageIndex===0;next.disabled=pageIndex>=pages-1;
-    for(const m of data.slice(pageIndex*50,pageIndex*50+50)){
+    visiblePageRows=data.slice(pageIndex*50,pageIndex*50+50);
+    for(const m of visiblePageRows){
       const key=rowKey(m),card=document.createElement('div');card.style.cssText='border-bottom:1px solid #ddd;padding:9px 4px;';
       const top=document.createElement('div');top.style.cssText='display:flex;gap:8px;align-items:center;flex-wrap:wrap;';
       const name=document.createElement('strong');name.textContent=(m.direction==='sent'?'Para: '+m.recipients.map(x=>x.fullname).filter(Boolean).join(', '):m.sender||'Remitente desconocido').slice(0,250);name.style.cssText='font-size:13px;overflow-wrap:anywhere;';
       const meta=document.createElement('span');meta.textContent=m.courseName+' · '+(m.date||'Sin fecha');meta.style.cssText='font-size:11px;color:#555;margin-left:auto;';
+      let rowCheckbox=null,rowReadButton=null;
       if(eligible(m)){
-        const ck=document.createElement('input');ck.type='checkbox';ck.checked=selectedRead.has(key);ck.disabled=loading||writing;
-        ck.dataset.mftMailSelect='1';ck.title='Seleccionar correo no leído';ck.setAttribute('aria-label','Seleccionar correo: '+m.subject);
+        const ck=document.createElement('input');rowCheckbox=ck;ck.type='checkbox';ck.checked=selectedRead.has(key);ck.disabled=loading||writing;
+        ck.dataset.mftMailSelect=key;ck.title='Seleccionar correo no leído';ck.setAttribute('aria-label','Seleccionar correo: '+m.subject);
         ck.onchange=()=>{if(loading||writing){ck.checked=selectedRead.has(key);return;}if(ck.checked)selectedRead.add(key);else selectedRead.delete(key);updateSelection();};
         top.appendChild(ck);
       }
       top.append(name,meta);
       const subject=document.createElement('div');subject.textContent=m.subject;subject.style.cssText='font-size:14px;margin:4px 0;font-weight:'+((m.unread&&m.direction==='received')?'bold':'normal')+';';
       const statusLine=document.createElement('div');statusLine.style.cssText='font-size:12px;margin-bottom:5px;color:'+(m.answer==='answered'?COLOR.green:m.answer==='pending'?COLOR.orange:'#555');
-      statusLine.textContent=answerText(m)+(m.direction==='received'?' · '+(m.unread?'No leído':'Leído'):'')+(m.attachments?' · '+m.attachments+' adjunto(s)':'')+(m.direction==='received'&&m.time?' · '+shortDuration(Date.now()-m.time*1000):'');
+      const updateRow=()=>{
+        statusLine.textContent=answerText(m)+(m.direction==='received'?' · '+(m.unread?'No leído':'Leído'):'')+(m.attachments?' · '+m.attachments+' adjunto(s)':'')+(m.direction==='received'&&m.time?' · '+shortDuration(Date.now()-m.time*1000):'');
+        statusLine.style.color=m.answer==='answered'?COLOR.green:m.answer==='pending'?COLOR.orange:'#555';
+        subject.style.fontWeight=m.unread&&m.direction==='received'?'bold':'normal';
+        if(!eligible(m)){
+          if(rowCheckbox){rowCheckbox.checked=false;rowCheckbox.remove();rowCheckbox=null;}
+          if(rowReadButton){rowReadButton.remove();rowReadButton=null;}
+        }
+      };
+      updateRow();
       const action=button(expanded.has(key)?'Ocultar mensaje':'Ver mensaje / responder',COLOR.blue),open=linkButton('Abrir en Moodle',mailCenterNativeUrl(m),COLOR.gray);
       const detailHost=document.createElement('div');detailHost.style.cssText='margin-top:8px;';
-      action.onclick=()=>{if(writing)return;if(expanded.has(key)){expanded.delete(key);detailHost.textContent='';action.textContent='Ver mensaje / responder';}else{expanded.add(key);action.textContent='Ocultar mensaje';fillDetail(m,detailHost);}};
+      action.onclick=()=>{if(writing)return;if(expanded.has(key)){expanded.delete(key);detailHost.textContent='';action.textContent='Ver mensaje / responder';}else{expanded.add(key);action.textContent='Ocultar mensaje';fillDetail(m,detailHost,updateRow);}};
       card.append(top,subject,statusLine,action);
       if(eligible(m)){
-        const readNow=button('Marcar como leído',COLOR.green);
+        const readNow=button('Marcar como leído',COLOR.green);rowReadButton=readNow;
         readNow.dataset.mftMailRead='ready';readNow.disabled=loading||writing;
         readNow.style.margin='0 5px';
         readNow.onclick=()=>markReadBatch([m]);
@@ -878,7 +901,7 @@ function showMailCenter(){
         card.appendChild(linkButton('Ver respuesta enviada · ID '+sentReply.id,mailCenterNativeUrl(sentReply,'sent'),COLOR.green));
       }
       card.append(open,detailHost);list.appendChild(card);
-      if(expanded.has(key))fillDetail(m,detailHost);
+      if(expanded.has(key))fillDetail(m,detailHost,updateRow);
     }
     if(!data.length){const p=document.createElement('p');p.textContent=loading?'Consultando…':'No hay mensajes para los filtros actuales.';list.appendChild(p);}
     updateSelection();
