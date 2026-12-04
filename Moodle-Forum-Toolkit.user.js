@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle Forum Toolkit - Gestor y Consolidador de Foros
 // @namespace    moodle-forum-toolkit
-// @version      1.18.14
+// @version      1.18.15
 // @description  Herramientas docentes para foros, correo interno y apoyo a la calificación en Moodle, siempre bajo acción explícita del tutor.
 // @author       Juan Pablo Moreno Ortiz
 // @license      MIT
@@ -49,7 +49,7 @@
 
 if (window.frameElement?.dataset?.mftUploader === '1') return;
 
-const VERSION = '1.18.14';
+const VERSION = '1.18.15';
 const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 const AUTHOR = 'Juan Pablo Moreno Ortiz';
 const DONATION_KEY = '@moreno3666';
@@ -598,6 +598,58 @@ async function mailCenterMarkRead(mail,api=mailCenterApi){
   return true;
 }
 
+// Require explicit server state, not merely an absent or falsy draft field.
+function mailCenterExplicitFalse(value){return value===false||value===0||value==='0';}
+function mailCenterComparableText(value){return String(value??'').replace(/\s+/g,' ').trim();}
+function mailCenterAssertReply(detail,original,expectedId,body,subject,isDraft,toText=mailCenterText){
+  if(String(detail?.id)!==String(expectedId)||String(detail?.course?.id)!==original.courseId)
+    throw new Error('El identificador o el aula de la respuesta no coinciden.');
+  if(isDraft?!mailCenterFlag(detail.draft):!mailCenterExplicitFalse(detail.draft))
+    throw new Error(isDraft?'El mensaje no es un borrador editable.':'Moodle no confirma que el borrador haya pasado a enviado.');
+  if(!mailCenterExplicitFalse(detail.deleted))throw new Error('No se confirma que la respuesta esté fuera de la papelera.');
+  if(!Array.isArray(detail.recipients)||detail.recipients.length!==1||String(detail.recipients[0].id)!==original.senderId||detail.recipients[0].type!=='to')
+    throw new Error('El destinatario de la respuesta no coincide.');
+  if(!Array.isArray(detail.references)||!detail.references.some(x=>String(x.id)===original.id))
+    throw new Error('La respuesta no está vinculada al correo original.');
+  if(!mailCenterComparableText(body)||mailCenterComparableText(toText(detail.content))!==mailCenterComparableText(body))
+    throw new Error('El texto almacenado en Moodle no coincide con la respuesta redactada.');
+  if(clean(detail.subject)!==subject)throw new Error('El asunto almacenado no coincide.');
+}
+async function mailCenterFindSent(original,id,api=mailCenterApi){
+  const query={courseid:Number(original.courseId),roles:['from'],draft:false,deleted:false};
+  // A newly sent message is normally at the top. Check subsequent pages too,
+  // with a bounded search rather than assuming success from the draft flag.
+  for(let offset=0;offset<500;){
+    const page=await api('local_mail_search_messages',{query,offset,limit:100});
+    if(!Array.isArray(page))throw new Error('La bandeja Enviados devolvió un formato inesperado.');
+    const hit=page.find(x=>String(x.id)===String(id));
+    if(hit){
+      if(String(hit.course?.id)!==original.courseId||!mailCenterExplicitFalse(hit.draft)||!mailCenterExplicitFalse(hit.deleted))
+        throw new Error('El registro encontrado en Enviados no tiene el estado esperado.');
+      return hit;
+    }
+    if(!page.length)return null;
+    offset+=page.length;
+  }
+  return null;
+}
+async function mailCenterConfirmSent(original,id,body,subject,api=mailCenterApi,toText=mailCenterText,pause=sleep){
+  let lastError='No se encontró el identificador en Enviados.';
+  for(let attempt=0;attempt<3;attempt++){
+    if(attempt)await pause(600*attempt);
+    try{
+      const detail=await mailCenterDetail({...original,id:String(id)},api);
+      mailCenterAssertReply(detail,original,id,body,subject,false,toText);
+      const listed=await mailCenterFindSent(original,id,api);
+      if(!listed)throw new Error('El mensaje aún no aparece en Enviados del aula.');
+      if(String(listed.sender?.id)!==String(detail.sender?.id)||!/^\d+$/.test(String(detail.sender?.id||'')))
+        throw new Error('No se pudo verificar el remitente en Enviados.');
+      return detail;
+    }catch(e){lastError=e.message;}
+  }
+  throw new Error(lastError);
+}
+
 function showMailCenter(){
   const previous=document.getElementById('mft-mail-center');
   if(previous){previous.style.display='flex';return;}
@@ -629,7 +681,7 @@ function showMailCenter(){
   const prev=button('Anterior'),next=button('Siguiente'),pageLabel=document.createElement('span');footer.append(prev,pageLabel,next);
   box.append(head,note,counts,filters,selectionBar,status,list,footer);ov.appendChild(box);document.body.appendChild(ov);
   let rows=[],courses=[],pageIndex=0,loading=false,writing=false,disposed=false;
-  const errors=[],completeSent=new Set(),detailCache=new Map(),drafts=new Map(),uncertain=new Map(),expanded=new Set();
+  const errors=[],completeSent=new Set(),detailCache=new Map(),drafts=new Map(),uncertain=new Map(),confirmedReplies=new Map(),expanded=new Set();
   const rowKey=m=>m.courseId+':'+m.direction+':'+m.id;
   const selectedRead=new Set();
   const active=()=>!disposed&&ov.isConnected;
@@ -723,12 +775,17 @@ function showMailCenter(){
         read.onclick=()=>markReadBatch([m]);
         send.disabled=uncertain.has(key);
         if(uncertain.has(key))msg.textContent=uncertain.get(key);
+        if(confirmedReplies.has(key)){
+          msg.textContent='Respuesta confirmada en Enviados de Moodle. ID '+confirmedReplies.get(key).id+'. ';
+          msg.appendChild(linkButton('Ver respuesta enviada',mailCenterNativeUrl(confirmedReplies.get(key),'sent'),COLOR.green));
+        }
         send.onclick=async()=>{
           if(writing||loading||!clean(reply.value)||uncertain.has(key))return;
           if(!/^\d+$/.test(m.senderId)||String(detail.sender?.id)!==m.senderId){msg.textContent='No se pudo verificar el destinatario.';return;}
           if(!window.confirm('¿Enviar esta respuesta únicamente a '+m.sender+' en '+m.courseName+'?'))return;
+          const body=reply.value.trim();
           writing=true;setBusy(loading);send.disabled=true;read.disabled=true;reply.disabled=true;
-          let draftId='',sendStarted=false;
+          let draftId='',sendStarted=false,confirmed=false,subject='';
           try{
             msg.textContent='Preparando borrador de respuesta…';
             const created=await mailCenterApi('local_mail_reply_message',{messageid:Number(m.id),all:false});
@@ -737,23 +794,50 @@ function showMailCenter(){
             const draft=await mailCenterDetail(draftMail);
             const to=(draft.recipients||[]).filter(x=>x.type==='to').map(x=>String(x.id));
             if(!mailCenterFlag(draft.draft)||to.length!==1||to[0]!==m.senderId||(draft.recipients||[]).length!==1||!(draft.references||[]).some(x=>String(x.id)===m.id))throw new Error('El borrador no coincide con el destinatario o mensaje original.');
+            subject=clean(draft.subject)||('RE: '+m.subject);
             const form=await mailCenterApi('local_mail_get_message_form',{messageid:Number(draftId)});
             if(!Number.isSafeInteger(Number(form?.draftitemid))||Number(form.draftitemid)<=0)throw new Error('No se obtuvo el área de archivos del borrador.');
-            await mailCenterApi('local_mail_update_message',{messageid:Number(draftId),data:{courseid:Number(m.courseId),to:[Number(m.senderId)],cc:[],bcc:[],subject:clean(draft.subject)||('RE: '+m.subject),content:esc(reply.value).replace(/\r?\n/g,'<br>'),format:1,draftitemid:Number(form.draftitemid)}});
+            await mailCenterApi('local_mail_update_message',{messageid:Number(draftId),data:{courseid:Number(m.courseId),to:[Number(m.senderId)],cc:[],bcc:[],subject,content:esc(body).replace(/\r?\n/g,'<br>'),format:1,draftitemid:Number(form.draftitemid)}});
             const updated=await mailCenterDetail(draftMail);
-            if(!mailCenterFlag(updated.draft)||(updated.recipients||[]).length!==1||String(updated.recipients[0].id)!==m.senderId||updated.recipients[0].type!=='to'||!(updated.references||[]).some(x=>String(x.id)===m.id))throw new Error('No se pudo verificar el borrador actualizado.');
-            sendStarted=true;msg.textContent='Enviando y verificando…';
-            await mailCenterApi('local_mail_send_message',{messageid:Number(draftId)});
-            const sent=await mailCenterDetail(draftMail);
-            if(mailCenterFlag(sent.draft)||String(sent.id)!==draftId)throw new Error('No se confirmó el estado enviado.');
-            m.answer='answered';drafts.delete(key);reply.value='';renderCounts();
-            msg.textContent='Respuesta enviada y verificada. Actualice para incorporarla a Enviados.';
-            uncertain.set(key,'Respuesta enviada. Actualice antes de otra respuesta.');
+            mailCenterAssertReply(updated,m,draftId,body,subject,true);
+            sendStarted=true;msg.textContent='Enviando y comprobando la bandeja Enviados…';
+            let sendError='';
+            try{await mailCenterApi('local_mail_send_message',{messageid:Number(draftId)});}
+            catch(e){sendError=e.message;}
+            // Even a network error during send may occur AFTER the server committed it.
+            // Never retry the send automatically.
+            let sent;
+            try{sent=await mailCenterConfirmSent(m,draftId,body,subject);}
+            catch(e){throw new Error((sendError?'Respuesta del servicio de envío: '+sendError+'. ':'')+e.message);}
+            const sentRow=mailCenterNormalize(sent,{id:m.courseId,name:m.courseName},'sent');
+            if(!sentRow)throw new Error('No se pudo incorporar el registro confirmado.');
+            if(!rows.some(x=>rowKey(x)===rowKey(sentRow)))rows.push(sentRow);
+            detailCache.set(rowKey(sentRow),sent);
+            confirmedReplies.set(key,sentRow);
+            m.answer='answered';drafts.delete(key);reply.value='';confirmed=true;
+            uncertain.set(key,'Respuesta confirmada en Enviados. ID '+draftId+'.');
+            let readWarning='';
+            try{if(m.unread){await mailCenterMarkRead(m);selectedRead.delete(key);detailCache.delete(key);}}
+            catch(e){readWarning=' No se pudo marcar el correo original como leído: '+e.message;}
+            say('Respuesta confirmada en Enviados · ID '+draftId+'.'+readWarning,!!readWarning);
           }catch(e){
-            const warning=(sendStarted?'Envío no confirmado: revise Enviados antes de reintentar. ':'No se completó la respuesta. ')+e.message;
+            const warning=(sendStarted?'Envío no confirmado. No reenvíe sin comprobar Enviados. ':'No se completó la respuesta. ')+e.message;
             msg.textContent=warning;uncertain.set(key,warning);
-            if(draftId)msg.appendChild(linkButton('Revisar borrador en Moodle',mailCenterNativeUrl({...m,id:draftId},'drafts'),COLOR.gray));
-          }finally{writing=false;setBusy(loading);read.disabled=!m.unread;reply.disabled=false;}
+            say(warning,true);
+            if(draftId){
+              msg.appendChild(linkButton('Revisar en Enviados',mailCenterNativeUrl({...m,id:draftId},'sent'),COLOR.gray));
+              msg.appendChild(linkButton('Revisar en Borradores',mailCenterNativeUrl({...m,id:draftId},'drafts'),COLOR.gray));
+            }
+          }finally{
+            writing=false;setBusy(loading);read.disabled=!m.unread;reply.disabled=false;
+            if(confirmed&&active()){
+              const previousScroll=list.scrollTop;
+              // Keep the verified original and exact sent ID visible even if
+              // an unread-only filter would otherwise remove the original.
+              if(state.value==='unread')state.value='all';
+              render();list.scrollTop=previousScroll;
+            }
+          }
         };
         host.append(reply,send,read,msg);
       }
@@ -789,6 +873,10 @@ function showMailCenter(){
         readNow.onclick=()=>markReadBatch([m]);
         card.appendChild(readNow);
       }
+      if(confirmedReplies.has(key)){
+        const sentReply=confirmedReplies.get(key);
+        card.appendChild(linkButton('Ver respuesta enviada · ID '+sentReply.id,mailCenterNativeUrl(sentReply,'sent'),COLOR.green));
+      }
       card.append(open,detailHost);list.appendChild(card);
       if(expanded.has(key))fillDetail(m,detailHost);
     }
@@ -812,6 +900,7 @@ function showMailCenter(){
             const result=await mailCenterMailbox(c,direction,mailCenterApi,say,()=>!active());
             if(!active())return;
             rows.push(...result.rows);
+            if(direction==='received')for(const m of result.rows)if(confirmedReplies.has(rowKey(m)))m.answer='answered';
             if(direction==='sent'&&result.complete)completeSent.add(String(c.id));
             if(!result.complete)errors.push(c.name+' · '+direction+': consulta parcial ('+result.rows.length+'/'+result.expected+').');
           }catch(e){errors.push(c.name+' · '+direction+': '+e.message);}
@@ -832,7 +921,7 @@ function showMailCenter(){
         try{const d=await getDetail(m);for(const x of mailCenterLinked(m,d,inbox))matched.add(rowKey(x));}
         catch(e){failed.add(m.courseId);}
       }
-      for(const m of inbox)m.answer=matched.has(rowKey(m))?'answered':completeSent.has(m.courseId)&&!failed.has(m.courseId)?'pending':'unknown';
+      for(const m of inbox)m.answer=confirmedReplies.has(rowKey(m))||matched.has(rowKey(m))?'answered':completeSent.has(m.courseId)&&!failed.has(m.courseId)?'pending':'unknown';
       say('Cruce finalizado. “Sin respuesta localizada” solo indica que no se encontró una referencia en los enviados consultados.'+(failed.size?' Algunas aulas tienen detalles no verificables.':''),!!failed.size);
     }finally{setBusy(false);if(active())render();}
   }
