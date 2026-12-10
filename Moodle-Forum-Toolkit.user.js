@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle Forum Toolkit - Gestor y Consolidador de Foros
 // @namespace    moodle-forum-toolkit
-// @version      1.18.17
+// @version      1.18.18
 // @description  Herramientas docentes para foros, correo interno y apoyo a la calificación en Moodle, siempre bajo acción explícita del tutor.
 // @author       Juan Pablo Moreno Ortiz
 // @license      MIT
@@ -49,7 +49,7 @@
 
 if (window.frameElement?.dataset?.mftUploader === '1') return;
 
-const VERSION = '1.18.17';
+const VERSION = '1.18.18';
 const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 const AUTHOR = 'Juan Pablo Moreno Ortiz';
 const DONATION_KEY = '@moreno3666';
@@ -2339,10 +2339,11 @@ async function scanEnvironmentCourse(course,onStatus=()=>{}){
   return {forums:forums.length,assignments:assignments.length};
 }
 
-function showEnvironmentConfig(){
+function showEnvironmentConfig(options={}){
+  const returnToGrading=typeof options.returnToGrading==='function'?options.returnToGrading:null;
   document.getElementById('mft-environment-config')?.remove();
   const ov=document.createElement('div');ov.id='mft-environment-config';
-  ov.style.cssText='position:fixed;inset:0;z-index:275000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:18px;font-family:Arial,sans-serif;';
+  ov.style.cssText='position:fixed;inset:0;z-index:320000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:18px;font-family:Arial,sans-serif;';
   const box=document.createElement('div');box.style.cssText='width:min(1100px,97vw);max-height:94vh;overflow:auto;background:white;border-radius:10px;padding:18px;color:#222;';
   const title=document.createElement('h2');title.textContent='⚙ Configurar entorno';title.style.marginTop='0';
   const intro=document.createElement('p');intro.style.cssText='font-size:13px;color:#555;line-height:1.5;';
@@ -2392,7 +2393,11 @@ function showEnvironmentConfig(){
   add.onclick=async()=>{const raw=clean(url.value);if(!raw)return;add.disabled=true;try{const item=await environmentCourseFromUrl(raw),arr=readEnvironmentCourses(),x=arr.find(v=>v.id===item.id);if(x)Object.assign(x,item,{active:true});else arr.push(item);saveEnvironmentCourses(arr);url.value='';status.style.color=COLOR.green;status.textContent='✓ Aula añadida: '+item.name;render();}catch(e){status.style.color=COLOR.red;status.textContent='✗ '+e.message;}finally{add.disabled=false;}};
   current.onclick=async()=>{let courseUrl='';try{if(/\/course\/view\.php$/i.test(location.pathname))courseUrl=normalizeCourseUrl(location.href);else{const link=gradingCourseLink(document,location.href);if(link?.url)courseUrl=normalizeCourseUrl(link.url);}}catch{}if(!courseUrl){status.style.color=COLOR.red;status.textContent='No se pudo identificar el aula actual.';return;}current.disabled=true;try{const item=await environmentCourseFromUrl(courseUrl),arr=readEnvironmentCourses(),x=arr.find(v=>v.id===item.id);if(x)Object.assign(x,item,{active:true});else arr.push(item);saveEnvironmentCourses(arr);status.style.color=COLOR.green;status.textContent='✓ Aula actual añadida: '+item.name;render();}catch(e){status.style.color=COLOR.red;status.textContent='✗ '+e.message;}finally{current.disabled=false;}};
   scan.onclick=async()=>{const courses=readEnvironmentCourses().filter(x=>x.active);if(!courses.length){status.style.color=COLOR.orange;status.textContent='Active al menos un aula antes de escanear.';return;}scan.disabled=true;let nf=0,na=0;try{for(let i=0;i<courses.length;i++){status.textContent='Escaneando '+(i+1)+'/'+courses.length+' · '+courses[i].name+'...';const r=await scanEnvironmentCourse(courses[i],t=>status.textContent=t);nf+=r.forums;na+=r.assignments;await sleep(REQUEST_PAUSE);}saveEnvironmentCourses(courses);status.style.color=COLOR.green;status.textContent='✓ Escaneo finalizado: '+nf+' foro(s) y '+na+' actividad(es). Todos quedaron desmarcados.';render();}catch(e){status.style.color=COLOR.red;status.textContent='✗ '+e.message;}finally{scan.disabled=false;}};
-  forumsBtn.onclick=()=>{ov.remove();showClassroomConfig();};gradingBtn.onclick=()=>{ov.remove();showGradingShortcuts();};close.onclick=()=>ov.remove();
+  const finishEnvironment=()=>{ov.remove();if(returnToGrading)returnToGrading();};
+  forumsBtn.onclick=()=>{ov.remove();showClassroomConfig();};
+  gradingBtn.onclick=()=>{if(returnToGrading)finishEnvironment();else{ov.remove();showGradingShortcuts();}};
+  close.onclick=finishEnvironment;
+  if(returnToGrading){forumsBtn.style.display='none';gradingBtn.textContent='Volver a seleccionar actividades';}
   const actions=document.createElement('div');actions.style.cssText='display:flex;gap:7px;flex-wrap:wrap;margin-top:10px;';actions.append(scan,forumsBtn,gradingBtn,close);
   box.append(title,intro,summary,courseList,manual,inventory,actions,status);ov.appendChild(box);document.body.appendChild(ov);render();
 }
@@ -3790,16 +3795,58 @@ function safeDownloadName(value){
   return clean(value||'archivo').replace(/[\\/:*?"<>|]+/g,'_').replace(/\s+/g,' ').trim().slice(0,140)||'archivo';
 }
 
-function showGradingShortcuts(){
+function showGradingShortcuts(options={}){
+  const inDashboard=typeof options.onApply==='function';
   document.getElementById('mft-grading-shortcuts')?.remove();
-  const ov=document.createElement('div');ov.id='mft-grading-shortcuts';ov.style.cssText='position:fixed;inset:0;z-index:270000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:18px;font-family:Arial,sans-serif;';
+  const ov=document.createElement('div');ov.id='mft-grading-shortcuts';ov.style.cssText='position:fixed;inset:0;z-index:310000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:18px;font-family:Arial,sans-serif;';
   const box=document.createElement('div');box.style.cssText='width:min(980px,96vw);max-height:92vh;overflow:auto;background:white;border-radius:10px;padding:18px;color:#222;';
-  const h=document.createElement('h2');h.textContent='📝 Calificaciones';h.style.marginTop='0';
-  const info=document.createElement('p');info.style.cssText='font-size:13px;color:#555;';info.textContent='Las actividades provienen únicamente del escaneo de aulas. Seleccione solo las que desea usar.';
+  const h=document.createElement('h2');h.textContent='📝 '+(inDashboard?'Configurar actividades del panel':'Calificaciones');h.style.marginTop='0';
+  const info=document.createElement('p');info.style.cssText='font-size:13px;color:#555;';
+  info.textContent=inDashboard?'Revise las actividades seleccionadas por aula. Puede cambiar la selección y aplicarla en este mismo panel.':'Las actividades provienen únicamente del escaneo de aulas. Seleccione solo las que desea usar.';
   const list=document.createElement('div'),status=document.createElement('div');status.style.cssText='font-size:12px;color:#555;margin-top:8px;';
-  const env=button('⚙ Configurar / escanear aulas',COLOR.green),openPanel=button('Abrir panel de calificaciones',COLOR.purple),close=button('Cerrar',COLOR.gray);
-  function render(){list.innerHTML='';const courses=readEnvironmentCourses(),items=readGradingTargets();for(const course of courses){const as=items.filter(x=>String(x.courseId||'')===String(course.id));const card=document.createElement('div');card.style.cssText='border:1px solid #ddd;border-radius:7px;margin:9px 0;padding:10px;';const title=document.createElement('strong');title.textContent=course.name+' · Aula ID '+course.id;card.appendChild(title);if(!as.length){const n=document.createElement('div');n.textContent='Sin actividades detectadas.';n.style.cssText='font-size:12px;color:#777;margin-top:6px;';card.appendChild(n);}for(const item of as){const row=document.createElement('label');row.style.cssText='display:flex;gap:7px;padding:6px 0;font-size:12px;cursor:pointer;';const ck=document.createElement('input');ck.type='checkbox';ck.checked=item.active===true;ck.onchange=()=>{const arr=readGradingTargets(),x=arr.find(v=>v.uid===item.uid);if(x){x.active=ck.checked;saveGradingTargets(arr);render();}};const t=document.createElement('span');t.textContent=item.name;row.append(ck,t);card.appendChild(row);}list.appendChild(card);}status.textContent=items.filter(x=>x.active).length+' actividad(es) seleccionada(s).';}
-  env.onclick=()=>{ov.remove();showEnvironmentConfig();};openPanel.onclick=()=>{if(!readGradingTargets().some(x=>x.active)){status.style.color=COLOR.orange;status.textContent='Seleccione al menos una actividad.';return;}ov.remove();openCentralGradingPanel();};close.onclick=()=>ov.remove();
+  const env=button('⚙ Configurar / escanear aulas',COLOR.green),openPanel=button(inDashboard?'Aplicar y actualizar panel':'Abrir panel de calificaciones',COLOR.purple),close=button(inDashboard?'Cancelar':'Cerrar',COLOR.gray);
+  let pending=new Map(readGradingTargets().map(x=>[x.uid,x.active===true]));
+  const selection=x=>inDashboard?(pending.has(x.uid)?pending.get(x.uid):x.active===true):x.active===true;
+  function render(){
+    list.innerHTML='';const courses=readEnvironmentCourses(),items=readGradingTargets();
+    if(!courses.length){const p=document.createElement('p');p.textContent='No hay aulas configuradas. Configure y escanee primero las aulas.';list.appendChild(p);}
+    const knownIds=new Set(courses.map(x=>String(x.id)));
+    const groups=courses.map(x=>({name:x.name+' · Aula ID '+x.id,items:items.filter(t=>String(t.courseId||'')===String(x.id))}));
+    const unassigned=items.filter(t=>!knownIds.has(String(t.courseId||'')));
+    if(unassigned.length)groups.push({name:'Actividades registradas sin aula asociada',items:unassigned});
+    for(const group of groups){
+      const card=document.createElement('div');card.style.cssText='border:1px solid #ddd;border-radius:7px;margin:9px 0;padding:10px;';
+      const title=document.createElement('strong');title.textContent=group.name;card.appendChild(title);
+      if(!group.items.length){const n=document.createElement('div');n.textContent='Sin actividades detectadas.';n.style.cssText='font-size:12px;color:#777;margin-top:6px;';card.appendChild(n);}
+      for(const item of group.items){
+        const row=document.createElement('label');row.style.cssText='display:flex;gap:7px;padding:6px 0;font-size:12px;cursor:pointer;';
+        const ck=document.createElement('input');ck.type='checkbox';ck.checked=selection(item);
+        ck.onchange=()=>{
+          if(inDashboard)pending.set(item.uid,ck.checked);
+          else{const arr=readGradingTargets(),x=arr.find(v=>v.uid===item.uid);if(x){x.active=ck.checked;saveGradingTargets(arr);}}
+          render();
+        };
+        const t=document.createElement('span');t.textContent=item.name;row.append(ck,t);card.appendChild(row);
+      }
+      list.appendChild(card);
+    }
+    status.style.color='#555';status.textContent=items.filter(selection).length+' actividad(es) seleccionada(s).';
+  }
+  env.onclick=()=>{
+    if(inDashboard){
+      if(readGradingTargets().some(x=>selection(x)!==(x.active===true))&&!window.confirm('Los cambios aún no aplicados en esta selección se descartarán al abrir la configuración de aulas. ¿Continuar?'))return;
+      ov.remove();showEnvironmentConfig({returnToGrading:()=>showGradingShortcuts(options)});
+    }else{ov.remove();showEnvironmentConfig();}
+  };
+  openPanel.onclick=()=>{
+    const items=readGradingTargets().map(x=>({...x,active:selection(x)}));
+    if(!items.some(x=>x.active)){status.style.color=COLOR.orange;status.textContent='Seleccione al menos una actividad.';return;}
+    if(inDashboard){
+      if(options.onApply(items)===false)return;
+      ov.remove();
+    }else{ov.remove();openCentralGradingPanel();}
+  };
+  close.onclick=()=>ov.remove();
   const actions=document.createElement('div');actions.style.cssText='display:flex;gap:7px;flex-wrap:wrap;margin-top:10px;';actions.append(env,openPanel,close);
   box.append(h,info,list,actions,status);ov.appendChild(box);document.body.appendChild(ov);render();
 }
@@ -4438,9 +4485,9 @@ function createGradingDashboard(){
   let data=[],units=[],targets=[],errors=[],selected='';
 
   const focusGradingSearch=()=>{
-    if(!ov.isConnected)return;
+    if(!ov.isConnected||document.getElementById('mft-grading-shortcuts')||document.getElementById('mft-environment-config'))return;
     const applyFocus=()=>{
-      if(!ov.isConnected)return;
+      if(!ov.isConnected||document.getElementById('mft-grading-shortcuts')||document.getElementById('mft-environment-config'))return;
       try{
         search.focus({preventScroll:true});
         search.select();
@@ -4529,7 +4576,8 @@ function createGradingDashboard(){
   }
 
   async function reload(){
-    refresh.disabled=true;left.innerHTML='<p>Recorriendo aulas, actividades y grupos configurados...</p>';summary.textContent='';
+    if(refresh.disabled)return;
+    refresh.disabled=true;configure.disabled=true;left.innerHTML='<p>Recorriendo aulas, actividades y grupos configurados...</p>';summary.textContent='';
     localStorage.setItem('mft_grading_delivery_filter',deliveryFilter.value);
     localStorage.setItem('mft_grading_review_filter',gradingFilter.value);
     try{
@@ -4540,7 +4588,7 @@ function createGradingDashboard(){
       data=[];units=[];targets=[];errors=[];left.innerHTML='';
       const p=document.createElement('p');p.style.color=COLOR.red;p.textContent='No fue posible cargar las calificaciones: '+error.message;left.appendChild(p);
       summary.textContent='';
-    }finally{refresh.disabled=false;}
+    }finally{refresh.disabled=false;configure.disabled=false;}
   }
 
   deliveryFilter.onchange=()=>{localStorage.setItem('mft_grading_delivery_filter',deliveryFilter.value);render();};
@@ -4612,7 +4660,21 @@ function createGradingDashboard(){
     }
   };
 
-  configure.onclick=showGradingShortcuts;
+  configure.onclick=()=>{
+    if(refresh.disabled||exportAll.disabled||downloadFiltered.disabled||downloadGroup.disabled)return;
+    showGradingShortcuts({onApply:items=>{
+      if(!ov.isConnected||refresh.disabled)return false;
+      const activeIds=new Set(items.filter(x=>x.active).map(x=>x.uid));
+      const current=data.find(x=>x.graderUrl===selected);
+      const removeCurrent=!!(selected&&(!current||!activeIds.has(current.targetUid)));
+      if(removeCurrent&&!window.confirm('La actividad del estudiante abierto ya no está seleccionada. Se cerrará su calificador. Verifique que guardó cualquier cambio. ¿Continuar?'))return false;
+      saveGradingTargets(items);
+      if(removeCurrent){
+        selected='';frame.removeAttribute('src');frame.style.display='none';hint.style.display='';
+      }
+      reload();return true;
+    }});
+  };
   close.onclick=()=>{
     window.removeEventListener('focus',focusGradingSearch);
     window.removeEventListener('pageshow',focusGradingSearch);
