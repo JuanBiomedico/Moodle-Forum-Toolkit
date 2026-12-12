@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Teams UNAD - Exportador de conversaciones
 // @namespace    https://github.com/JuanBiomedico/Moodle-Forum-Toolkit
-// @version      0.4.5
-// @description  Exportacion independiente HTML y PDF local; recorrido bidireccional.
+// @version      0.5.0
+// @description  Mapeo local de chats, buscador y seleccion multiple; exportacion individual HTML/PDF.
 // @match        https://teams.microsoft.com/*
 // @match        https://teams.cloud.microsoft/*
 // @grant        GM_getValue
@@ -128,7 +128,7 @@ function restoreSaved(){
 }
 function diagnostic(){
  const info=identity(),p=inspectPanes(),groups=[...p.groups].map(([e,n])=>({tag:e.tagName,tid:e.getAttribute('data-tid')||'',role:e.getAttribute('role')||'',messages:n,top:Math.round(e.scrollTop),height:e.clientHeight,scrollHeight:e.scrollHeight,overflow:getComputedStyle(e).overflowY}));
- const d={version:'0.4.5',rendered:p.messages.length,unresolved:p.unresolved,groups,headerDetected:!!info.title,routeIdDetected:!!info.route,navIdDetected:!!info.navId,navSelected:!!info.navNode,ambiguous:info.ambiguous,selected:!!selection,strong:!!selection?.strong,anchorCount:selection?.anchors.size||0};
+ const d={version:'0.5.0',rendered:p.messages.length,unresolved:p.unresolved,groups,headerDetected:!!info.title,routeIdDetected:!!info.route,navIdDetected:!!info.navId,navSelected:!!info.navNode,ambiguous:info.ambiguous,selected:!!selection,strong:!!selection?.strong,anchorCount:selection?.anchors.size||0};
  console.info('[Teams UNAD] Diagnostico estructural',d);
  say('Diagnostico: '+d.rendered+' mensajes · '+groups.length+' panel(es) · '+p.unresolved+' sin panel · encabezado '+(d.headerDetected?'si':'no')+' · ID '+(d.routeIdDetected||d.navIdDetected?'si':'no')+' · F12 > Consola');
 }
@@ -430,11 +430,197 @@ async function importJSON(file){
   assertSelected();const n=mergeMessages(arr);save();updateMetrics();say('Importados '+n+' mensajes nuevos; total '+count());
  }catch(e){say('Error al importar: '+e.message);}
 }
+// Mapeo experimental, activado únicamente por el usuario. No abre chats ni lee mensajes.
+const MAP_ROW='[data-tid*="chat-list-item"],[data-tid*="chat-item"],[data-tid*="conversation-item"],[data-tid*="chatListItem"],[data-thread-id],[data-chat-id],[role="treeitem"],[role="listitem"],[role="option"],a[href*="/l/chat/"]';
+const MAP_LIST='[data-tid*="chat-list"],[data-tid*="chatList"],[data-tid*="conversation-list"],[data-tid*="chat-sidebar"],[data-tid*="chat-pane-list"],[data-tid*="chat-rail"],[role="tree"],[role="listbox"]';
+const MAP_NAME='[data-tid*="chat-name"],[data-tid*="chat-title"],[data-tid*="chat-list-item-name"],[data-tid*="display-name"],[data-tid*="conversation-name"],[data-tid*="conversation-title"],[data-tid*="chatName"],[data-tid*="chatTitle"]';
+const mapEntries=new Map(),mapChosen=new Set();
+let mapPanel,mapSearch,mapType,mapList,mapSummary,mapNote,mapWalking=false,mapCancel=false;
+const fold=v=>clean(v).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+function isNavLabel(v){
+ return /^(chat|chats|copilot|favoritos|favorites|borradores|drafts|guardado|saved|vistas rápidas|quick views|no leído|unread|chats de reuniones|meeting chats|canales|channels|equipos|teams|archivados|archived|ver más|see more|mostrar más|show more|nuevo chat|new chat|aplicaciones|apps|actividad|activity)$/i.test(clean(v));
+}
+function chatKind(row){
+ const raw=fold([row.getAttribute('data-chat-type'),row.getAttribute('data-conversation-type'),row.getAttribute('aria-label'),row.getAttribute('data-tid')].filter(Boolean).join(' '));
+ if(/group.?chat|chat grupal|conversacion grupal|groupconversation|(^|\s)group(\s|$)/.test(raw))return 'Grupal';
+ if(/one.?to.?one|oneonone|chat individual|chat privado|(^|\s)individual(\s|$)|(^|\s)personal(\s|$)/.test(raw))return 'Individual';
+ if(/meeting.?chat|chat de reunion/.test(raw))return 'Reunión';
+ return 'Sin clasificar';
+}
+function rowThread(row){
+ const vals=[row.getAttribute('data-thread-id'),row.getAttribute('data-chat-id'),row.getAttribute('data-conversation-id')];
+ for(const e of row.querySelectorAll('[data-thread-id],[data-chat-id],[data-conversation-id]'))vals.push(e.getAttribute('data-thread-id'),e.getAttribute('data-chat-id'),e.getAttribute('data-conversation-id'));
+ const ids=new Set(vals.filter(v=>v&&validThread(v)));
+ for(const a of [row,...row.querySelectorAll('a[href]')]){const id=routeId(a.getAttribute('href')||'');if(id)ids.add(id);}
+ return ids.size===1?[...ids][0]:'';
+}
+function rowName(row){
+ // Evitar copiar el mensaje de vista previa o la hora como nombre.
+ for(const e of row.querySelectorAll(MAP_NAME)){
+  const n=clean(e.innerText||e.textContent);if(n&&n.length<=180&&!isNavLabel(n))return n;
+ }
+ const lines=String(row.innerText||'').split('\n').map(clean).filter(Boolean);
+ const name=lines.find(n=>!isNavLabel(n)&&!/^\d{1,2}[:/]\d{2}(?:[:/]\d{2,4})?(?:\s*[ap]\.?\s*m\.?)?$/i.test(n)&&!/^(usted|you|tú):/i.test(n));
+ if(name&&name.length<=180)return name;
+ // Algunos chats compactos solo exponen una etiqueta accesible.
+ const title=clean(row.getAttribute('title'));
+ return title&&title.length<=180&&!isNavLabel(title)?title:'';
+}
+function mapDescriptor(row){
+ const r=row.getBoundingClientRect();
+ if(!visible(row)||r.width<55||r.height<15||r.height>220||r.left>innerWidth*.65||row.querySelector(SEL)||row.closest(HEADER))return null;
+ const tid=String(row.getAttribute('data-tid')||'');
+ const explicit=/chat.?list.?item|chat.?item|conversation.?item/i.test(tid)||!!rowThread(row);
+ const scope=row.closest(MAP_LIST);
+ if(!explicit&&!scope)return null;
+ if(!explicit&&row.getAttribute('aria-expanded')!==null)return null;
+ if(!explicit&&row.querySelector('[role="treeitem"],[role="listitem"],[role="option"]'))return null;
+ const label=rowName(row);
+ if(!label||isNavLabel(label))return null;
+ const thread=rowThread(row),type=chatKind(row);
+ // Etiqueta local provisional: no se usa para abrir ni vincular chats automáticamente.
+ return {label,thread,type,tid,weak:!thread};
+}
+function mapSnapshot(){
+ const list=[];
+ for(const row of rendered(MAP_ROW)){
+  const d=mapDescriptor(row);if(d)list.push({row,...d});
+ }
+ // Evitar contar tanto el envoltorio como la fila interior.
+ return list.filter(a=>!list.some(b=>a!==b&&a.row.contains(b.row)&&(
+  (a.thread&&a.thread===b.thread)||fold(a.label)===fold(b.label))));
+}
+function localMapKey(d){return d.thread?'id:'+d.thread:'label:'+fold(d.label);}
+function mergeMap(snapshot){
+ // Sin ID, nombres idénticos se agrupan como coincidencia provisional y se advierte.
+ // No se considera una identidad válida para captura ni se fusionan archivos de mensajes.
+ const counts=new Map();let added=0;
+ for(const d of snapshot){
+  const k=localMapKey(d);counts.set(k,(counts.get(k)||0)+1);
+  const old=mapEntries.get(k);
+  if(!old){mapEntries.set(k,{label:d.label,thread:d.thread,type:d.type,weak:d.weak,occurrences:1});added++;}
+  else if(old.type==='Sin clasificar'&&d.type!=='Sin clasificar')old.type=d.type;
+ }
+ for(const [k,n] of counts){const d=mapEntries.get(k);d.occurrences=Math.max(d.occurrences,n);}
+ return added;
+}
+function mapFiltered(){
+ const q=fold(mapSearch?.value||''),type=mapType?.value||'all';
+ return [...mapEntries.entries()].filter(([,d])=>(!q||fold(d.label).includes(q))&&(type==='all'||d.type===type)).sort((a,b)=>a[1].label.localeCompare(b[1].label,'es'));
+}
+function updateMapUI(){
+ if(!mapList)return;
+ mapList.replaceChildren();
+ const entries=mapFiltered();
+ for(const [k,d] of entries){
+  const l=document.createElement('label');l.style.cssText='display:flex;align-items:flex-start;gap:7px;padding:7px 3px;border-bottom:1px solid #ddd;cursor:pointer';
+  const c=document.createElement('input');c.type='checkbox';c.checked=mapChosen.has(k);c.style.margin='2px 0 0';
+  c.onchange=()=>{if(c.checked)mapChosen.add(k);else mapChosen.delete(k);updateMapSummary();};
+  const txt=document.createElement('div');txt.style.cssText='min-width:0;overflow-wrap:anywhere';
+  const title=document.createElement('strong');title.textContent=d.label;txt.append(title);
+  const meta=document.createElement('div');meta.style.cssText='color:#555;font-size:10px;margin-top:3px';
+  meta.textContent=d.type+' · '+(d.weak?'Nombre provisional':'ID de hilo')+(d.weak&&d.occurrences>1?' · '+d.occurrences+' filas homónimas; revisar':'');
+  txt.append(meta);l.append(c,txt);mapList.append(l);
+ }
+ if(!entries.length){const p=document.createElement('p');p.textContent='No hay coincidencias. Abra la vista Chat de Teams y pulse Añadir visibles.';mapList.append(p);}
+ updateMapSummary();
+}
+function updateMapSummary(){if(mapSummary)mapSummary.textContent=mapEntries.size+' entradas mapeadas · '+mapFiltered().length+' mostradas · '+mapChosen.size+' seleccionadas';}
+function mapVisible(){
+ if(active||mapWalking){say('Detenga el recorrido activo antes de mapear.');return;}
+ const snap=mapSnapshot(),added=mergeMap(snap);
+ updateMapUI();
+ mapNote.textContent='Añadidas '+added+' entradas; '+snap.length+' filas detectadas. Desplácese en la lista de Teams y pulse Añadir visibles para ampliar.';
+ const signature={rows:snap.length,selectors:[...new Set(snap.map(d=>d.tid||d.row.getAttribute('role')||d.row.tagName))],strong:snap.filter(d=>!d.weak).length};
+ console.info('[Teams UNAD] Mapeo estructural',signature);
+}
+function mapScroller(snapshot){
+ if(!snapshot.length)return null;
+ const candidates=new Map();
+ for(const {row} of snapshot){
+  for(let p=row.parentElement;p&&p!==document.body&&p!==document.documentElement;p=p.parentElement){
+   const r=p.getBoundingClientRect();
+   if(r.height>=100&&r.width<=innerWidth*.65&&r.left<innerWidth*.45&&p.scrollHeight>p.clientHeight+4&&/^(auto|scroll|overlay)$/.test(getComputedStyle(p).overflowY)&&!p.querySelector(SEL)){
+    candidates.set(p,(candidates.get(p)||0)+1);
+   }
+  }
+ }
+ // Exigir un único ancestro que cubra todas las filas mapeadas.
+ const full=[...candidates].filter(([,n])=>n===snapshot.length).map(([p])=>p);
+ return full.length===1?full[0]:null;
+}
+async function walkMap(){
+ if(active||mapWalking){say('Detenga el recorrido activo antes de mapear.');return;}
+ const snap=mapSnapshot(),sc=mapScroller(snap);
+ mergeMap(snap);updateMapUI();
+ if(!sc){mapNote.textContent='No se identificó un único panel lateral desplazable. Use Añadir visibles mientras se desplaza manualmente.';return;}
+ mapWalking=true;mapCancel=false;
+ const start=sc.scrollTop;
+ let reason='Límite de seguridad alcanzado; listado posiblemente parcial',quiet=0,empty=0,steps=0;
+ try{
+  sc.scrollTop=0;await sleep(650);
+  while(!mapCancel&&steps<150){
+   if(!visible(sc)||active){reason='Panel lateral cambiado; mapeo parcial';break;}
+   const rows=mapSnapshot().filter(d=>sc.contains(d.row)),added=mergeMap(rows);
+   updateMapUI();steps++;
+   if(!rows.length)empty++;else empty=0;
+   if(empty>=3){reason='No se detectan filas; mapeo parcial';break;}
+   const before=sc.scrollTop,height=sc.scrollHeight,edge=height-sc.clientHeight-before<=4;
+   mapNote.textContent='Mapeando lista · paso '+steps+' · '+mapEntries.size+' entradas';
+   if(edge){
+    await sleep(750);
+    if(mapCancel)break;
+    const more=mergeMap(mapSnapshot().filter(d=>sc.contains(d.row)));updateMapUI();
+    if(!added&&!more&&Math.abs(sc.scrollHeight-height)<4&&sc.scrollHeight-sc.clientHeight-sc.scrollTop<=4)quiet++;else quiet=0;
+    if(quiet>=3){reason='Extremo lateral estable; no garantiza chats ocultos o archivados';break;}
+   }else{
+    quiet=0;
+    sc.scrollTop=Math.min(height-sc.clientHeight,before+Math.max(1,Math.floor(sc.clientHeight*.55)));
+    await sleep(550);
+    if(Math.abs(sc.scrollTop-before)<2&&Math.abs(sc.scrollHeight-height)<4){reason='Desplazamiento lateral bloqueado; mapeo parcial';break;}
+   }
+  }
+  if(mapCancel)reason='Mapeo detenido por el usuario';
+ }catch(e){reason='Mapeo interrumpido: '+e.message;}
+ finally{
+  if(visible(sc))sc.scrollTop=start;
+  mapWalking=false;mapNote.textContent=reason+' · '+mapEntries.size+' entradas';updateMapUI();
+ }
+}
+function saveMapSelection(){
+ const chats=[...mapChosen].map(k=>mapEntries.get(k)).filter(Boolean).map(d=>({name:d.label,type:d.type,threadId:d.thread||null,identity:d.weak?'provisional':'thread',possibleHomonyms:d.weak&&d.occurrences>1}));
+ if(!chats.length){mapNote.textContent='Seleccione al menos una entrada.';return;}
+ download('Teams_UNAD_Seleccion_chats_'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify({version:'0.5.0',createdAt:new Date().toISOString(),note:'Listado local de conversaciones seleccionadas; no contiene mensajes. Nombres sin ID son provisionales.',chats},null,2),'application/json;charset=utf-8');
+ mapNote.textContent=chats.length+' entradas seleccionadas exportadas (sin mensajes).';
+}
+function buildMapPanel(parent){
+ mapPanel=document.createElement('section');mapPanel.style.cssText='display:none;border:1px solid #c8c4db;border-radius:8px;padding:8px;margin:8px 0;background:#fff;color:#222';
+ const title=document.createElement('strong');title.textContent='Mapa de conversaciones (experimental)';mapPanel.append(title);
+ const controls=document.createElement('div');controls.style.cssText='display:flex;flex-wrap:wrap;gap:5px;margin:8px 0';mapPanel.append(controls);
+ press(controls,'Añadir visibles',mapVisible);press(controls,'Recorrer lista lateral',walkMap);
+ press(controls,'Detener mapeo',()=>{mapCancel=true;});
+ mapSearch=document.createElement('input');mapSearch.type='search';mapSearch.placeholder='Buscar conversación…';mapSearch.style.cssText='box-sizing:border-box;width:100%;padding:6px;margin-bottom:5px;color:#222;background:#fff;border:1px solid #aaa;border-radius:5px';mapSearch.oninput=updateMapUI;mapPanel.append(mapSearch);
+ mapType=document.createElement('select');mapType.style.cssText='box-sizing:border-box;width:100%;padding:5px;background:white;color:#222';
+ for(const v of ['all','Grupal','Individual','Reunión','Sin clasificar']){const o=document.createElement('option');o.value=v;o.textContent=v==='all'?'Todos los tipos':v;mapType.append(o);}
+ mapType.onchange=updateMapUI;mapPanel.append(mapType);
+ const selectControls=document.createElement('div');selectControls.style.cssText='display:flex;flex-wrap:wrap;gap:5px;margin:6px 0';
+ press(selectControls,'Seleccionar mostrados',()=>{for(const [k] of mapFiltered())mapChosen.add(k);updateMapUI();});
+ press(selectControls,'Quitar selección',()=>{mapChosen.clear();updateMapUI();});
+ press(selectControls,'Limpiar mapa',()=>{if(mapWalking)return;if(window.confirm('¿Limpiar solo el listado de chats? Los mensajes guardados no se eliminan.')){mapEntries.clear();mapChosen.clear();updateMapUI();}});
+ mapPanel.append(selectControls);
+ mapSummary=document.createElement('p');mapSummary.style.cssText='font-size:11px;font-weight:bold;margin:6px 0';mapPanel.append(mapSummary);
+ mapList=document.createElement('div');mapList.style.cssText='max-height:210px;overflow:auto;overscroll-behavior:contain;border:1px solid #ddd;padding:2px 5px';mapPanel.append(mapList);
+ const actions=document.createElement('div');actions.style.cssText='display:flex;gap:5px;flex-wrap:wrap;margin-top:7px';mapPanel.append(actions);
+ press(actions,'Guardar selección JSON',saveMapSelection);
+ press(actions,'Cerrar mapa',()=>{mapCancel=true;mapPanel.style.display='none';});
+ mapNote=document.createElement('p');mapNote.style.cssText='color:#555;font-size:10px;line-height:1.4';mapNote.textContent='Solo mapea la lista; no abre chats ni extrae mensajes. Los nombres sin ID son provisionales. Los grupos cerrados deben expandirse manualmente.';mapPanel.append(mapNote);
+ parent.append(mapPanel);updateMapUI();
+}
 function init(){
  if(document.getElementById('unad-teams-exporter-panel'))return;
- root=document.createElement('section');root.id='unad-teams-exporter-panel';root.style.cssText='position:fixed;bottom:0;right:12px;z-index:2147483646;width:345px;max-width:calc(100vw - 24px);border:1px solid #aaa;border-radius:10px 10px 0 0;background:#f6f5fc;color:#222;box-shadow:0 0 18px #0003;font:12px Arial';
+ root=document.createElement('section');root.id='unad-teams-exporter-panel';root.style.cssText='position:fixed;bottom:0;right:12px;z-index:2147483646;width:345px;max-width:calc(100vw - 24px);max-height:95vh;overflow:auto;border:1px solid #aaa;border-radius:10px 10px 0 0;background:#f6f5fc;color:#222;box-shadow:0 0 18px #0003;font:12px Arial';
  const shadow=root.attachShadow({mode:'closed'});
- const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.4.5';
+ const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.5.0';
  const togg=document.createElement('span');bar.append(togg);shadow.append(bar);
  content=document.createElement('div');content.style.cssText='padding:0 12px 12px';shadow.append(content);
  status=document.createElement('p');status.style.cssText='font-size:11px';content.append(status);
@@ -447,11 +633,13 @@ function init(){
   const option=document.createElement('option');option.value=value;option.textContent=label;directionInput.append(option);
  }
  dirLabel.append(directionInput);content.insertBefore(dirLabel,buttons);
- press(buttons,'Seleccionar chat abierto',chooseConversation);
- press(buttons,'Iniciar / Pausar / Reanudar',scan);
+ press(buttons,'Mapear chats',()=>{if(active){say('Detenga la extracción antes de mapear');return;}mapPanel.style.display='block';mapVisible();});
+ press(buttons,'Seleccionar chat abierto',()=>{if(mapWalking){say('Detenga el mapeo antes de seleccionar');return;}chooseConversation();});
+ press(buttons,'Iniciar / Pausar / Reanudar',()=>{if(mapWalking){say('Detenga el mapeo antes de extraer');return;}return scan();});
  press(buttons,'Detener',()=>{if(!active){say('No hay recorrido activo');return;}stop=true;paused=false;say('Deteniendo...');});
  press(buttons,'Capturar visibles',()=>{if(active){say('Detenga el recorrido antes de la captura manual');return;}const n=capture();say('Captura visible: '+n+' nuevos · '+count()+' guardados');});
  press(buttons,'Recuperar guardado',restoreSaved);
+ buildMapPanel(content);
  const dates=document.createElement('div');dates.style.cssText='display:flex;gap:5px;margin:10px 0';content.append(dates);
  for(const [label,start] of [['Desde',true],['Hasta',false]]){const l=document.createElement('label');l.textContent=label+' ';const d=document.createElement('input');d.type='date';d.style.cssText='width:118px;font-size:11px';l.append(d);dates.append(l);if(start)from=d;else to=d;}
  const exports=document.createElement('div');exports.style.cssText='display:flex;flex-wrap:wrap;gap:5px';content.append(exports);
