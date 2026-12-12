@@ -1,13 +1,26 @@
 # Manual de Usuario
 ## Moodle Forum Toolkit - Gestor y Consolidador de Foros
 
-**Versión:** 1.17.2  
+**Versión:** 1.18.18  
 **Autor:** Juan Pablo Moreno Ortiz  
 **Licencia:** MIT
 
 > Herramienta independiente y no oficial. No está afiliada ni respaldada por Moodle Pty Ltd ni por la Universidad Nacional Abierta y a Distancia.
 
 ---
+
+## Novedades y flujo vigente (1.18.18)
+
+1. Abra **Configurar entorno**, active las aulas y escanee. Seleccione los foros y actividades requeridos; un nuevo escaneo deja los elementos detectados sin marcar.
+2. En **Foros**, consolide las selecciones y use la respuesta debajo del mensaje o el editor completo.
+3. En **Centralizador de correos**, consulte las aulas activas, filtre recibidos/enviados, marque correos como leídos y responda directamente. La respuesta confirmada ofrece un enlace a Enviados sin reconstruir la lista. La verificación de respuestas es independiente del estado de lectura.
+4. En **Calificaciones**, seleccione actividades y abra el panel; dentro de este puede configurar las actividades de nuevo sin abrir otra pestaña. Para prellenar rúbricas, cargue un CSV o la URL de una pestaña de Google Sheets. Si hay varias filas por estudiante, seleccione una antes de aplicar. Revise las notas y observaciones antes de guardar.
+5. Para descargas reanudables, seleccione una carpeta autorizada. Se omiten archivos de nombre coincidente y tamaño mayor que cero; no se verifica su contenido por huella digital.
+6. En SAI se recuerda la última observación aplicada por escenario.
+
+**Acceso privado:** si se cambia la visibilidad del repositorio a privado, abra el [archivo estable en GitHub](https://github.com/JuanBiomedico/Moodle-Forum-Toolkit/blob/main/Moodle-Forum-Toolkit.user.js) con una cuenta autorizada y use la opción de descarga del archivo. Importe o actualice manualmente el userscript en Tampermonkey si el enlace Raw o la actualización automática no funcionan. No incluya tokens de acceso en el código ni en enlaces compartidos.
+
+Las instrucciones de esta sección prevalecen sobre descripciones de interfaces anteriores en este documento.
 
 ## 1. Propósito
 
