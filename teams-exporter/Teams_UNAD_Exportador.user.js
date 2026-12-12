@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Teams UNAD - Exportador de conversaciones
 // @namespace    https://github.com/JuanBiomedico/Moodle-Forum-Toolkit
-// @version      0.4.2
-// @description  Seleccion explicita, panel aislado y captura limitada al chat verificado.
+// @version      0.4.3
+// @description  Recorrido bidireccional desde posicion actual, con verificacion de solapamiento.
 // @match        https://teams.microsoft.com/*
 // @match        https://teams.cloud.microsoft/*
 // @grant        GM_getValue
@@ -16,7 +16,7 @@
 'use strict';
 if(window.top!==window.self)return;
 const SEL='[data-tid="chat-pane-message"]',sleep=ms=>new Promise(r=>setTimeout(r,ms)),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let key='',items=Object.create(null),active=false,paused=false,stop=false,runState='Sin recorrido',status,metrics,from,to,root,content,selection=null;
+let key='',items=Object.create(null),active=false,paused=false,stop=false,runState='Sin recorrido',status,metrics,from,to,root,content,directionInput,selection=null;
 const HEADER='[data-tid="chat-header"],[data-tid="chat-pane-header"],[data-tid="conversation-header"]';
 const TITLE='[data-tid="chat-header-title"],[data-tid="chat-header-name"],[data-tid="chat-title"],[data-tid="conversation-title"]';
 const LIST='[data-tid="chat-pane-message-list"],[data-tid="message-list"],[data-tid="chat-pane-messages"],[role="log"]';
@@ -76,18 +76,21 @@ function sameIdentity(a,b){
  return !a.ambiguous&&a.host===b.host&&a.path===b.path&&a.route===b.route&&a.navId===b.navId&&a.title===b.title;
 }
 function conversation(){return selection?.label||'';}
-function assertSelected(){
+function assertIdentity(){
  if(!selection||!key)throw Error('Seleccione primero el chat abierto.');
  const now=identity();
  if(!sameIdentity(now,selection.identity))throw Error('Cambio de chat o identidad no verificable. Seleccione de nuevo.');
  if(!visible(selection.pane))throw Error('Teams reemplazo u oculto el panel. Seleccione de nuevo.');
+ if(!selection.strong&&now.navNode!==selection.identity.navNode)throw Error('Cambio de elemento de navegacion. Seleccione de nuevo.');
+}
+const overlaps=(a,b)=>[...a].some(id=>b.has(id));
+const sameAnchors=(a,b)=>a.size===b.size&&[...a].every(id=>b.has(id));
+function assertSelected(requireOverlap=false){
+ assertIdentity();
  const p=inspectPanes();
  if(p.groups.size!==1||p.unresolved||!p.groups.has(selection.pane))throw Error('Panel de mensajes cambio o es ambiguo. Seleccione de nuevo.');
  const anchors=anchorSet(selection.pane);
- if(!selection.strong){
-  if(selection.identity.navNode&&now.navNode!==selection.identity.navNode)throw Error('Cambio de elemento de navegacion. Seleccione de nuevo.');
-  if(![...anchors].some(id=>selection.anchors.has(id)))throw Error('Sin continuidad de IDs. Seleccione de nuevo y recupere el guardado local si corresponde.');
- }
+ if((requireOverlap||!selection.strong)&&!overlaps(anchors,selection.anchors))throw Error('Sin continuidad de IDs. Seleccione de nuevo y recupere el guardado local si corresponde.');
  return anchors;
 }
 function chooseConversation(){
@@ -98,7 +101,7 @@ function chooseConversation(){
  if(!info.title&&!stable){say('No se encontro encabezado o ID de chat verificable. Use Diagnostico.');return;}
  if(!stable&&!anchors.size){say('Sin IDs de mensajes para verificar continuidad. Use Diagnostico.');return;}
  const label=info.title||clean(window.prompt('Nombre de conversacion (etiqueta local):',''));if(!label)return;
- if(!window.confirm('Seleccionar: '+label+'\n'+p.messages.length+' mensajes renderizados.\n'+(stable?'ID de hilo detectado.':'Sin ID de hilo: captura manual con solapamiento.')))return;
+ if(!window.confirm('Seleccionar: '+label+'\n'+p.messages.length+' mensajes renderizados.\n'+(stable?'ID de hilo detectado.':'Sin ID de hilo: captura con solapamiento obligatorio; no cambie de chat durante el recorrido.')))return;
  const now=identity(),check=inspectPanes();
  if(!sameIdentity(now,info)||check.groups.size!==1||check.unresolved||!check.groups.has(pane)||(!stable&&(info.navNode!==now.navNode||![...anchorSet(pane)].some(id=>anchors.has(id))))){say('El chat cambio durante la seleccion. Intente de nuevo.');return;}
  const newKey='teams-unad-v3:'+info.host+':'+(stable?encodeURIComponent(stable):'manual:'+Date.now()+':'+Math.random().toString(36).slice(2));
@@ -109,7 +112,7 @@ function chooseConversation(){
  index[newKey]={label,host:info.host,strong:!!stable,updated:new Date().toISOString()};GM_setValue(ARCHIVES,index);
  selection={identity:now,pane,anchors:anchorSet(pane),strong:!!stable,label,legacyKey};key=newKey;items=next;
  runState='Seleccionado; integridad no verificada';updateMetrics();
- say('Seleccionado: '+label+' · '+count()+' guardados · '+(stable?'ID de hilo':'modo manual conservador'));
+ say('Seleccionado: '+label+' · '+count()+' guardados · '+(stable?'ID de hilo':'identidad local por continuidad'));
 }
 function restoreSaved(){
  if(active)throw Error('Detenga el recorrido antes de recuperar datos.');
@@ -125,7 +128,7 @@ function restoreSaved(){
 }
 function diagnostic(){
  const info=identity(),p=inspectPanes(),groups=[...p.groups].map(([e,n])=>({tag:e.tagName,tid:e.getAttribute('data-tid')||'',role:e.getAttribute('role')||'',messages:n,top:Math.round(e.scrollTop),height:e.clientHeight,scrollHeight:e.scrollHeight,overflow:getComputedStyle(e).overflowY}));
- const d={version:'0.4.2',rendered:p.messages.length,unresolved:p.unresolved,groups,headerDetected:!!info.title,routeIdDetected:!!info.route,navIdDetected:!!info.navId,navSelected:!!info.navNode,ambiguous:info.ambiguous,selected:!!selection,strong:!!selection?.strong};
+ const d={version:'0.4.3',rendered:p.messages.length,unresolved:p.unresolved,groups,headerDetected:!!info.title,routeIdDetected:!!info.route,navIdDetected:!!info.navId,navSelected:!!info.navNode,ambiguous:info.ambiguous,selected:!!selection,strong:!!selection?.strong,anchorCount:selection?.anchors.size||0};
  console.info('[Teams UNAD] Diagnostico estructural',d);
  say('Diagnostico: '+d.rendered+' mensajes · '+groups.length+' panel(es) · '+p.unresolved+' sin panel · encabezado '+(d.headerDetected?'si':'no')+' · ID '+(d.routeIdDetected||d.navIdDetected?'si':'no')+' · F12 > Consola');
 }
@@ -147,8 +150,8 @@ function extractMeta(el){
  }
  return {author,time};
 }
-function capture(){
- const anchors=assertSelected();
+function capture(requireOverlap=false){
+ const anchors=assertSelected(requireOverlap);
  let added=0,changed=false;
  rendered(SEL,selection.pane).forEach(el=>{
   const text=(el.innerText||'').trim();if(!text)return;
@@ -197,43 +200,72 @@ function exportAs(kind){
  say(arr.length+' mensajes exportados; para PDF abra HTML y use Ctrl+P');
 }
 function press(parent,label,fn){const b=document.createElement('button');b.textContent=label;b.style.cssText='padding:6px 8px;border:1px solid #aaa;border-radius:6px;background:white;color:#222;cursor:pointer;font:12px Arial';b.type='button';b.onclick=()=>{try{Promise.resolve(fn()).catch(e=>say('Error: '+e.message));}catch(e){say(e.message);}};parent.append(b);return b;}
+// Paso deliberadamente menor que media pantalla; permite solapamiento incluso en vistas pequeñas.
+const stepSize=h=>Math.max(1,Math.floor(h*.30));
+const edgeDistance=(e,d)=>d<0?Math.max(0,e.scrollTop):Math.max(0,e.scrollHeight-e.clientHeight-e.scrollTop);
 async function scan(){
  if(active){paused=!paused;say(paused?'Pausado':'Reanudado');return;}
- assertSelected();
- if(!selection.strong){say('Recorrido automatico bloqueado: no hay ID de hilo fiable. Use Capturar visibles con solapamiento.');return;}
- const sc=pane();if(!sc){say('No hay contenedor desplazable. Use Capturar visibles.');return;}
- active=true;paused=false;stop=false;runState='En curso';
- async function ready(){while(paused&&!stop)await sleep(250);if(stop)return false;assertSelected();return true;}
- try{
-  capture();
-  // Mismos incrementos y tiempos que v0.4.1; guardas de identidad antes y despues de cada espera.
-  say('Buscando extremo reciente...');
+ assertSelected(true);
+ const sc=pane();
+ if(!sc){capture(true);runState='Sin contenedor desplazable; solo mensajes renderizados, integridad no confirmada';say(runState);return;}
+ const direction=directionInput.value==='older'?-1:1;
+ const label=direction<0?'hacia antiguos':'hacia recientes';
+ active=true;paused=false;stop=false;directionInput.disabled=true;runState='En curso '+label;
+ async function ready(){
+  while(paused&&!stop)await sleep(200);
+  if(stop)return false;
+  assertIdentity();return true;
+ }
+ // Esperar a que Teams renderice; dos muestras coincidentes de IDs y geometría.
+ // La falta de solapamiento nunca autoriza guardar un bloque nuevo.
+ async function settle(){
+  let previous=null;
   for(let i=0;i<20;i++){
-   if(!await ready())break;
-   const before=sc.scrollTop;sc.scrollTop=sc.scrollHeight;
-   await sleep(650);if(!await ready())break;capture();
-   if(Math.abs(sc.scrollTop-before)<2&&i>=3)break;
+   await sleep(i===0?750:300);
+   if(!await ready())return null;
+   let anchors;
+   try{anchors=assertSelected(true);}catch(e){
+    assertIdentity();previous=null;continue;
+   }
+   const current={anchors,top:sc.scrollTop,height:sc.scrollHeight};
+   if(previous&&sameAnchors(previous.anchors,anchors)&&Math.abs(previous.top-current.top)<2&&Math.abs(previous.height-current.height)<4)return current;
+   previous=current;
   }
-  let stagnant=0,steps=0,lastOldest='';
-  while(!stop&&steps<1500){
+  throw Error('No se pudo verificar continuidad o estabilizacion del bloque. No se guardaron mensajes de ese bloque.');
+ }
+ let steps=0,stagnant=0,edgeSince=0;
+ try{
+  capture(true);say('Captura inicial: '+count()+' mensajes · '+label);
+  while(!stop&&steps<3000){
    if(!await ready())break;
-   const before=sc.scrollTop,beforeHeight=sc.scrollHeight,priorCount=count();
-   sc.scrollTop=Math.max(0,before-Math.max(180,sc.clientHeight*.45));
-   await sleep(850);if(!await ready())break;capture();steps++;
-   const old=sortMessages()[0]?.id||'';
+   const previous=assertSelected(true),before=sc.scrollTop,height=sc.scrollHeight,priorCount=count();
+   const delta=stepSize(sc.clientHeight)*direction;
+   sc.scrollTop=Math.max(0,Math.min(Math.max(0,sc.scrollHeight-sc.clientHeight),before+delta));
+   const settled=await settle();if(!settled||stop)break;
+   if(!await ready())break;
+   capture(true);steps++;
+   const changed=count()>priorCount||!sameAnchors(previous,settled.anchors)||Math.abs(sc.scrollHeight-height)>4;
    const moved=Math.abs(sc.scrollTop-before)>2;
-   const loaded=count()>priorCount||old!==lastOldest||Math.abs(sc.scrollHeight-beforeHeight)>4;
-   lastOldest=old;
-   if(!moved&&!loaded&&sc.scrollTop<5)stagnant++;else stagnant=0;
-   say('Paso '+steps+' · '+count()+' mensajes · sin avance '+stagnant+'/20');
-   if(stagnant>=20){runState='Sin avance en extremo superior; inicio NO confirmado, extraccion posiblemente parcial';break;}
+   if(!changed&&!moved){
+    stagnant++;
+    if(edgeDistance(sc,direction)<=4){if(!edgeSince)edgeSince=Date.now();}
+    else edgeSince=0;
+   }else{stagnant=0;edgeSince=0;}
+   say('Paso '+steps+' · '+label+' · '+count()+' mensajes · sin avance '+stagnant);
+   if(stagnant>=6&&edgeSince&&Date.now()-edgeSince>=8000){
+    runState='Extremo '+(direction<0?'superior':'inferior')+' sin avance; historial completo NO confirmado';break;
+   }
+   if(stagnant>=15&&!edgeSince){runState='Desplazamiento sin avance fuera del extremo; extraccion parcial';break;}
    if(steps%25===0)save();
   }
   if(stop)runState='Detenido por usuario; extraccion parcial posible';
-  else if(steps>=1500)runState='Limite de recorrido alcanzado; extraccion parcial posible';
-  else if(runState==='En curso')runState='Recorrido terminado sin confirmar integridad';
+  else if(steps>=3000)runState='Limite de recorrido alcanzado; extraccion parcial posible';
+  else if(runState.startsWith('En curso'))runState='Recorrido terminado sin confirmar integridad';
  }catch(e){runState='Interrumpido: '+e.message+' Extraccion parcial posible.';}
- finally{active=false;paused=false;try{save();say(runState+' · '+count()+' mensajes');}catch(e){say('Error al guardar: '+e.message+' · exporte los datos en memoria');}}
+ finally{
+  active=false;paused=false;directionInput.disabled=false;
+  try{save();say(runState+' · '+count()+' mensajes');}catch(e){say('Error al guardar: '+e.message+' · exporte los datos en memoria');}
+ }
 }
 function mergeMessages(arr){
  let n=0;
@@ -263,12 +295,19 @@ function init(){
  if(document.getElementById('unad-teams-exporter-panel'))return;
  root=document.createElement('section');root.id='unad-teams-exporter-panel';root.style.cssText='position:fixed;bottom:0;right:12px;z-index:2147483646;width:345px;max-width:calc(100vw - 24px);border:1px solid #aaa;border-radius:10px 10px 0 0;background:#f6f5fc;color:#222;box-shadow:0 0 18px #0003;font:12px Arial';
  const shadow=root.attachShadow({mode:'closed'});
- const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.4.2';
+ const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.4.3';
  const togg=document.createElement('span');bar.append(togg);shadow.append(bar);
  content=document.createElement('div');content.style.cssText='padding:0 12px 12px';shadow.append(content);
  status=document.createElement('p');status.style.cssText='font-size:11px';content.append(status);
  metrics=document.createElement('p');metrics.style.cssText='font-size:11px;color:#555';content.append(metrics);
  const buttons=document.createElement('div');buttons.style.cssText='display:flex;flex-wrap:wrap;gap:5px';content.append(buttons);
+ const dirLabel=document.createElement('label');dirLabel.style.cssText='display:block;margin:6px 0 8px';
+ dirLabel.textContent='Recorrido desde posicion actual: ';
+ directionInput=document.createElement('select');directionInput.style.cssText='width:100%;margin-top:4px;padding:5px;background:white;color:#222;font:12px Arial';
+ for(const [value,label] of [['newer','Hacia mensajes recientes (bajar)'],['older','Hacia mensajes antiguos (subir)']]){
+  const option=document.createElement('option');option.value=value;option.textContent=label;directionInput.append(option);
+ }
+ dirLabel.append(directionInput);content.insertBefore(dirLabel,buttons);
  press(buttons,'Seleccionar chat abierto',chooseConversation);
  press(buttons,'Iniciar / Pausar / Reanudar',scan);
  press(buttons,'Detener',()=>{if(!active){say('No hay recorrido activo');return;}stop=true;paused=false;say('Deteniendo...');});
@@ -281,7 +320,7 @@ function init(){
  const fileInput=document.createElement('input');fileInput.type='file';fileInput.accept='.json,application/json';fileInput.style.display='none';fileInput.onchange=()=>{if(fileInput.files[0])importJSON(fileInput.files[0]);fileInput.value='';};content.append(fileInput);
  press(exports,'Importar JSON',()=>fileInput.click());
  press(exports,'Diagnostico',diagnostic);
- const tip=document.createElement('p');tip.style.cssText='font-size:10px;color:#555';tip.textContent='Desplace con solapamiento y pulse Capturar visibles. Exportar no captura otros chats. Fechas por ID estimadas. HTML → Ctrl+P.';content.append(tip);
+ const tip=document.createElement('p');tip.style.cssText='font-size:10px;color:#555';tip.textContent='El recorrido empieza donde estas; no cambies de chat mientras corre. Si pierde solapamiento, se detiene. Exportar solo usa registros guardados. HTML → Ctrl+P.';content.append(tip);
  let collapsed=GM_getValue('teams-unad-v042-collapsed',true);
  function render(){content.style.display=collapsed?'none':'block';togg.textContent=collapsed?'＋':'－';}
  bar.onclick=()=>{collapsed=!collapsed;GM_setValue('teams-unad-v042-collapsed',collapsed);render();};render();document.body.append(root);say('Inactivo. Abra un chat y pulse Seleccionar chat abierto.');updateMetrics();
