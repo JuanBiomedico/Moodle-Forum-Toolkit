@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Teams UNAD - Exportador de conversaciones
 // @namespace    https://github.com/JuanBiomedico/Moodle-Forum-Toolkit
-// @version      0.4.3
-// @description  Recorrido bidireccional desde posicion actual, con verificacion de solapamiento.
+// @version      0.4.4
+// @description  Recorrido bidireccional con parada rapida en extremos y espera pasiva de carga.
 // @match        https://teams.microsoft.com/*
 // @match        https://teams.cloud.microsoft/*
 // @grant        GM_getValue
@@ -128,7 +128,7 @@ function restoreSaved(){
 }
 function diagnostic(){
  const info=identity(),p=inspectPanes(),groups=[...p.groups].map(([e,n])=>({tag:e.tagName,tid:e.getAttribute('data-tid')||'',role:e.getAttribute('role')||'',messages:n,top:Math.round(e.scrollTop),height:e.clientHeight,scrollHeight:e.scrollHeight,overflow:getComputedStyle(e).overflowY}));
- const d={version:'0.4.3',rendered:p.messages.length,unresolved:p.unresolved,groups,headerDetected:!!info.title,routeIdDetected:!!info.route,navIdDetected:!!info.navId,navSelected:!!info.navNode,ambiguous:info.ambiguous,selected:!!selection,strong:!!selection?.strong,anchorCount:selection?.anchors.size||0};
+ const d={version:'0.4.4',rendered:p.messages.length,unresolved:p.unresolved,groups,headerDetected:!!info.title,routeIdDetected:!!info.route,navIdDetected:!!info.navId,navSelected:!!info.navNode,ambiguous:info.ambiguous,selected:!!selection,strong:!!selection?.strong,anchorCount:selection?.anchors.size||0};
  console.info('[Teams UNAD] Diagnostico estructural',d);
  say('Diagnostico: '+d.rendered+' mensajes · '+groups.length+' panel(es) · '+p.unresolved+' sin panel · encabezado '+(d.headerDetected?'si':'no')+' · ID '+(d.routeIdDetected||d.navIdDetected?'si':'no')+' · F12 > Consola');
 }
@@ -233,29 +233,51 @@ async function scan(){
   }
   throw Error('No se pudo verificar continuidad o estabilizacion del bloque. No se guardaron mensajes de ese bloque.');
  }
- let steps=0,stagnant=0,edgeSince=0;
+ // En el extremo no se vuelve a ordenar el mismo desplazamiento.
+ // Se esperan tres muestras consecutivas sin IDs nuevos ni cambios de geometría.
+ async function waitAtEdge(){
+  let quiet=0,previous=assertSelected(true),height=sc.scrollHeight,top=sc.scrollTop;
+  for(let i=0;i<12;i++){
+   say('Comprobando extremo '+(direction<0?'superior':'inferior')+' · '+count()+' mensajes · estable '+quiet+'/3');
+   await sleep(800);
+   if(!await ready())return 'stop';
+   const anchors=assertSelected(true),added=capture(true);
+   if(edgeDistance(sc,direction)>4)return 'continue';
+   const busy=sc.matches('[aria-busy="true"]')||rendered('[aria-busy="true"],[role="progressbar"]',sc).length>0;
+   const stable=!added&&!busy&&sameAnchors(previous,anchors)&&Math.abs(sc.scrollHeight-height)<4&&Math.abs(sc.scrollTop-top)<2;
+   quiet=stable?quiet+1:0;
+   if(quiet>=3)return 'stable';
+   previous=anchors;height=sc.scrollHeight;top=sc.scrollTop;
+  }
+  return 'uncertain';
+ }
+ let steps=0,stagnant=0;
  try{
   capture(true);say('Captura inicial: '+count()+' mensajes · '+label);
   while(!stop&&steps<3000){
    if(!await ready())break;
-   const previous=assertSelected(true),before=sc.scrollTop,height=sc.scrollHeight,priorCount=count();
+   if(edgeDistance(sc,direction)<=4){
+    const result=await waitAtEdge();
+    if(result==='stop')break;
+    if(result==='continue'){stagnant=0;continue;}
+    runState=result==='stable'
+     ?'Recorrido finalizado: extremo '+(direction<0?'superior':'inferior')+' estable, sin mensajes adicionales; integridad no confirmada'
+     :'Recorrido detenido: carga o extremo inestable; extraccion posiblemente parcial';
+    break;
+   }
+   assertSelected(true);
+   const before=sc.scrollTop,height=sc.scrollHeight,priorCount=count();
    const delta=stepSize(sc.clientHeight)*direction;
    sc.scrollTop=Math.max(0,Math.min(Math.max(0,sc.scrollHeight-sc.clientHeight),before+delta));
    const settled=await settle();if(!settled||stop)break;
    if(!await ready())break;
-   capture(true);steps++;
-   const changed=count()>priorCount||!sameAnchors(previous,settled.anchors)||Math.abs(sc.scrollHeight-height)>4;
+   const added=capture(true);steps++;
    const moved=Math.abs(sc.scrollTop-before)>2;
-   if(!changed&&!moved){
-    stagnant++;
-    if(edgeDistance(sc,direction)<=4){if(!edgeSince)edgeSince=Date.now();}
-    else edgeSince=0;
-   }else{stagnant=0;edgeSince=0;}
-   say('Paso '+steps+' · '+label+' · '+count()+' mensajes · sin avance '+stagnant);
-   if(stagnant>=6&&edgeSince&&Date.now()-edgeSince>=8000){
-    runState='Extremo '+(direction<0?'superior':'inferior')+' sin avance; historial completo NO confirmado';break;
-   }
-   if(stagnant>=15&&!edgeSince){runState='Desplazamiento sin avance fuera del extremo; extraccion parcial';break;}
+   const geometryChanged=Math.abs(sc.scrollHeight-height)>4;
+   // Cambios de renderizado por sí solos no demuestran avance.
+   stagnant=(!moved&&!geometryChanged&&count()===priorCount)?stagnant+1:0;
+   say('Paso '+steps+' · '+label+' · '+count()+' mensajes · +'+added+' nuevos'+(stagnant?' · sin avance '+stagnant+'/3':''));
+   if(stagnant>=3&&edgeDistance(sc,direction)>4){runState='Desplazamiento bloqueado fuera del extremo; extraccion parcial';break;}
    if(steps%25===0)save();
   }
   if(stop)runState='Detenido por usuario; extraccion parcial posible';
@@ -295,7 +317,7 @@ function init(){
  if(document.getElementById('unad-teams-exporter-panel'))return;
  root=document.createElement('section');root.id='unad-teams-exporter-panel';root.style.cssText='position:fixed;bottom:0;right:12px;z-index:2147483646;width:345px;max-width:calc(100vw - 24px);border:1px solid #aaa;border-radius:10px 10px 0 0;background:#f6f5fc;color:#222;box-shadow:0 0 18px #0003;font:12px Arial';
  const shadow=root.attachShadow({mode:'closed'});
- const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.4.3';
+ const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.4.4';
  const togg=document.createElement('span');bar.append(togg);shadow.append(bar);
  content=document.createElement('div');content.style.cssText='padding:0 12px 12px';shadow.append(content);
  status=document.createElement('p');status.style.cssText='font-size:11px';content.append(status);
@@ -320,7 +342,7 @@ function init(){
  const fileInput=document.createElement('input');fileInput.type='file';fileInput.accept='.json,application/json';fileInput.style.display='none';fileInput.onchange=()=>{if(fileInput.files[0])importJSON(fileInput.files[0]);fileInput.value='';};content.append(fileInput);
  press(exports,'Importar JSON',()=>fileInput.click());
  press(exports,'Diagnostico',diagnostic);
- const tip=document.createElement('p');tip.style.cssText='font-size:10px;color:#555';tip.textContent='El recorrido empieza donde estas; no cambies de chat mientras corre. Si pierde solapamiento, se detiene. Exportar solo usa registros guardados. HTML → Ctrl+P.';content.append(tip);
+ const tip=document.createElement('p');tip.style.cssText='font-size:10px;color:#555';tip.textContent='El recorrido empieza donde estas y termina en un extremo estable. No cambies de chat durante la captura. Exportar solo usa registros guardados. HTML → Ctrl+P.';content.append(tip);
  let collapsed=GM_getValue('teams-unad-v042-collapsed',true);
  function render(){content.style.display=collapsed?'none':'block';togg.textContent=collapsed?'＋':'－';}
  bar.onclick=()=>{collapsed=!collapsed;GM_setValue('teams-unad-v042-collapsed',collapsed);render();};render();document.body.append(root);say('Inactivo. Abra un chat y pulse Seleccionar chat abierto.');updateMetrics();
