@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Teams UNAD - Exportador de conversaciones
 // @namespace    https://github.com/JuanBiomedico/Moodle-Forum-Toolkit
-// @version      0.5.0
-// @description  Mapeo local de chats, buscador y seleccion multiple; exportacion individual HTML/PDF.
+// @version      0.5.1
+// @description  Cola experimental de extraccion de chats seleccionados, con validacion de identidad y guardado local.
 // @match        https://teams.microsoft.com/*
 // @match        https://teams.cloud.microsoft/*
 // @grant        GM_getValue
@@ -93,16 +93,18 @@ function assertSelected(requireOverlap=false){
  if((requireOverlap||!selection.strong)&&!overlaps(anchors,selection.anchors))throw Error('Sin continuidad de IDs. Seleccione de nuevo y recupere el guardado local si corresponde.');
  return anchors;
 }
-function chooseConversation(){
- if(active){say('Detenga el recorrido antes de cambiar de chat');return;}
+function chooseConversation(expected=null){
+ if(active){say('Detenga el recorrido antes de cambiar de chat');return false;}
  const info=identity(),p=inspectPanes();
  if(info.ambiguous||p.groups.size!==1||p.unresolved||!p.messages.length){say('Seleccion no segura: encabezado/panel ambiguo o chat sin mensajes. Use Diagnostico.');return;}
  const pane=[...p.groups.keys()][0],anchors=anchorSet(pane),stable=info.route||info.navId;
  if(!info.title&&!stable){say('No se encontro encabezado o ID de chat verificable. Use Diagnostico.');return;}
  if(!stable&&!anchors.size){say('Sin IDs de mensajes para verificar continuidad. Use Diagnostico.');return;}
- const label=info.title||clean(window.prompt('Nombre de conversacion (etiqueta local):',''));if(!label)return;
- if(!window.confirm('Seleccionar: '+label+'\n'+p.messages.length+' mensajes renderizados.\n'+(stable?'ID de hilo detectado.':'Sin ID de hilo: captura con solapamiento obligatorio; no cambie de chat durante el recorrido.')))return;
+ if(expected&&!matchesTarget(info,expected))return false;
+ const label=info.title||(expected?expected.label:clean(window.prompt('Nombre de conversacion (etiqueta local):','')));if(!label)return false;
+ if(!expected&&!window.confirm('Seleccionar: '+label+'\n'+p.messages.length+' mensajes renderizados.\n'+(stable?'ID de hilo detectado.':'Sin ID de hilo: captura con solapamiento obligatorio; no cambie de chat durante el recorrido.')))return false;
  const now=identity(),check=inspectPanes();
+ if(expected&&!matchesTarget(now,expected))return false;
  if(!sameIdentity(now,info)||check.groups.size!==1||check.unresolved||!check.groups.has(pane)||(!stable&&(info.navNode!==now.navNode||![...anchorSet(pane)].some(id=>anchors.has(id))))){say('El chat cambio durante la seleccion. Intente de nuevo.');return;}
  const newKey='teams-unad-v3:'+info.host+':'+(stable?encodeURIComponent(stable):'manual:'+Date.now()+':'+Math.random().toString(36).slice(2));
  const next=Object.assign(Object.create(null),GM_getValue(newKey,{})||{});
@@ -113,6 +115,7 @@ function chooseConversation(){
  selection={identity:now,pane,anchors:anchorSet(pane),strong:!!stable,label,legacyKey};key=newKey;items=next;
  runState='Seleccionado; integridad no verificada';updateMetrics();
  say('Seleccionado: '+label+' · '+count()+' guardados · '+(stable?'ID de hilo':'identidad local por continuidad'));
+ return true;
 }
 function restoreSaved(){
  if(active)throw Error('Detenga el recorrido antes de recuperar datos.');
@@ -128,7 +131,7 @@ function restoreSaved(){
 }
 function diagnostic(){
  const info=identity(),p=inspectPanes(),groups=[...p.groups].map(([e,n])=>({tag:e.tagName,tid:e.getAttribute('data-tid')||'',role:e.getAttribute('role')||'',messages:n,top:Math.round(e.scrollTop),height:e.clientHeight,scrollHeight:e.scrollHeight,overflow:getComputedStyle(e).overflowY}));
- const d={version:'0.5.0',rendered:p.messages.length,unresolved:p.unresolved,groups,headerDetected:!!info.title,routeIdDetected:!!info.route,navIdDetected:!!info.navId,navSelected:!!info.navNode,ambiguous:info.ambiguous,selected:!!selection,strong:!!selection?.strong,anchorCount:selection?.anchors.size||0};
+ const d={version:'0.5.1',rendered:p.messages.length,unresolved:p.unresolved,groups,headerDetected:!!info.title,routeIdDetected:!!info.route,navIdDetected:!!info.navId,navSelected:!!info.navNode,ambiguous:info.ambiguous,selected:!!selection,strong:!!selection?.strong,anchorCount:selection?.anchors.size||0};
  console.info('[Teams UNAD] Diagnostico estructural',d);
  say('Diagnostico: '+d.rendered+' mensajes · '+groups.length+' panel(es) · '+p.unresolved+' sin panel · encabezado '+(d.headerDetected?'si':'no')+' · ID '+(d.routeIdDetected||d.navIdDetected?'si':'no')+' · F12 > Consola');
 }
@@ -329,8 +332,8 @@ async function scan(){
  const label=direction<0?'hacia antiguos':'hacia recientes';
  active=true;paused=false;stop=false;directionInput.disabled=true;runState='En curso '+label;
  async function ready(){
-  while(paused&&!stop)await sleep(200);
-  if(stop)return false;
+  while((paused||batchRunning&&batchPaused)&&!stop&&!batchStop)await sleep(200);
+  if(stop||batchRunning&&batchStop){stop=true;return false;}
   assertIdentity();return true;
  }
  // Esperar a que Teams renderice; dos muestras coincidentes de IDs y geometría.
@@ -420,7 +423,7 @@ function mergeMessages(arr){
 }
 async function importJSON(file){
  try{
-  if(active)throw Error('Detenga el recorrido antes de importar.');
+  if(active||batchRunning)throw Error('Detenga el recorrido antes de importar.');
   assertSelected();const original=selection;
   const raw=JSON.parse(await file.text()),arr=Array.isArray(raw)?raw:raw?.messages;
   if(!Array.isArray(arr))throw Error('Formato JSON no reconocido');
@@ -436,6 +439,8 @@ const MAP_LIST='[data-tid*="chat-list"],[data-tid*="chatList"],[data-tid*="conve
 const MAP_NAME='[data-tid*="chat-name"],[data-tid*="chat-title"],[data-tid*="chat-list-item-name"],[data-tid*="display-name"],[data-tid*="conversation-name"],[data-tid*="conversation-title"],[data-tid*="chatName"],[data-tid*="chatTitle"]';
 const mapEntries=new Map(),mapChosen=new Set();
 let mapPanel,mapSearch,mapType,mapList,mapSummary,mapNote,mapWalking=false,mapCancel=false;
+let batchRunning=false,batchPaused=false,batchStop=false,batchStatus,batchResults=[];
+const MAP_STORE='teams-unad-v051-map:'+location.host,BATCH_STORE='teams-unad-v051-results:'+location.host;
 const fold=v=>clean(v).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
 function isNavLabel(v){
  return /^(chat|chats|copilot|favoritos|favorites|borradores|drafts|guardado|saved|vistas rápidas|quick views|no leído|unread|chats de reuniones|meeting chats|canales|channels|equipos|teams|archivados|archived|ver más|see more|mostrar más|show more|nuevo chat|new chat|aplicaciones|apps|actividad|activity)$/i.test(clean(v));
@@ -515,7 +520,7 @@ function updateMapUI(){
  for(const [k,d] of entries){
   const l=document.createElement('label');l.style.cssText='display:flex;align-items:flex-start;gap:7px;padding:7px 3px;border-bottom:1px solid #ddd;cursor:pointer';
   const c=document.createElement('input');c.type='checkbox';c.checked=mapChosen.has(k);c.style.margin='2px 0 0';
-  c.onchange=()=>{if(c.checked)mapChosen.add(k);else mapChosen.delete(k);updateMapSummary();};
+  c.disabled=batchRunning;c.onchange=()=>{if(c.checked)mapChosen.add(k);else mapChosen.delete(k);persistMap();updateMapSummary();};
   const txt=document.createElement('div');txt.style.cssText='min-width:0;overflow-wrap:anywhere';
   const title=document.createElement('strong');title.textContent=d.label;txt.append(title);
   const meta=document.createElement('div');meta.style.cssText='color:#555;font-size:10px;margin-top:3px';
@@ -526,10 +531,155 @@ function updateMapUI(){
  updateMapSummary();
 }
 function updateMapSummary(){if(mapSummary)mapSummary.textContent=mapEntries.size+' entradas mapeadas · '+mapFiltered().length+' mostradas · '+mapChosen.size+' seleccionadas';}
-function mapVisible(){
- if(active||mapWalking){say('Detenga el recorrido activo antes de mapear.');return;}
- const snap=mapSnapshot(),added=mergeMap(snap);
+function persistMap(){GM_setValue(MAP_STORE,{entries:[...mapEntries.values()],selected:[...mapChosen]});}
+function restoreMap(){
+ if(mapEntries.size)return;
+ const data=GM_getValue(MAP_STORE,null);
+ if(!data||!Array.isArray(data.entries))return;
+ for(const d of data.entries)if(d&&typeof d.label==='string'&&d.label.trim())mapEntries.set(localMapKey(d),d);
+ for(const k of data.selected||[])if(mapEntries.has(k))mapChosen.add(k);
  updateMapUI();
+}
+async function importMap(file){
+ if(batchRunning||mapWalking||active)throw Error('Detenga el proceso activo.');
+ const data=JSON.parse(await file.text());if(!Array.isArray(data.chats))throw Error('Seleccione un JSON de listado de chats, no de mensajes.');
+ const rows=data.chats.filter(d=>d&&typeof d.name==='string'&&d.name.trim()).map(d=>({label:clean(d.name),thread:validThread(d.threadId||'')?d.threadId:'',type:['Individual','Grupal','Reunión'].includes(d.type)?d.type:'Sin clasificar',weak:!validThread(d.threadId||''),occurrences:d.possibleHomonyms?2:1}));
+ for(const d of rows){const k=localMapKey(d),old=mapEntries.get(k);if(!old)mapEntries.set(k,d);else old.occurrences=Math.max(old.occurrences||1,d.occurrences);mapChosen.add(k);}
+ persistMap();updateMapUI();mapNote.textContent=rows.length+' entradas importadas y seleccionadas.';
+}
+// Exactitud conservadora: no se aceptan prefijos truncados ni coincidencias parciales.
+const equalLabel=(a,b)=>clean(a).toLocaleLowerCase('es')===clean(b).toLocaleLowerCase('es');
+function matchesTarget(info,d){
+ if(!info||info.ambiguous)return false;
+ const id=info.route||info.navId;
+ if(d.thread)return id===d.thread;
+ return !!info.title&&equalLabel(info.title,d.label);
+}
+function matchingRows(rows,d){
+ return rows.filter(r=>d.thread?r.thread===d.thread:equalLabel(r.label,d.label));
+}
+async function batchReady(){
+ while(batchPaused&&!batchStop)await sleep(200);
+ return !batchStop;
+}
+function batchSay(v){if(batchStatus)batchStatus.textContent=v;}
+async function locateTarget(d){
+ let rows=mapSnapshot(),match=matchingRows(rows,d);
+ if(match.length>1)throw Error('Varias filas coinciden; requiere selección manual.');
+ if(match.length===1)return match[0].row;
+ const sc=mapScroller(rows);
+ if(!sc)throw Error('No se encontró la conversación en la lista visible.');
+ sc.scrollTop=0;await sleep(500);
+ for(let i=0;i<150;i++){
+  if(!await batchReady())return null;
+  if(!visible(sc))throw Error('El panel lateral cambió.');
+  rows=mapSnapshot().filter(r=>sc.contains(r.row));match=matchingRows(rows,d);
+  if(match.length>1)throw Error('Varias filas coinciden; requiere selección manual.');
+  if(match.length===1)return match[0].row;
+  const before=sc.scrollTop,height=sc.scrollHeight;
+  if(height-sc.clientHeight-before<=4)break;
+  sc.scrollTop=Math.min(height-sc.clientHeight,before+Math.max(1,Math.floor(sc.clientHeight*.65)));
+  await sleep(450);
+  if(Math.abs(sc.scrollTop-before)<2&&Math.abs(sc.scrollHeight-height)<4)break;
+ }
+ throw Error('No se encontró la conversación en el panel lateral; expanda sus secciones.');
+}
+async function openBatchTarget(d){
+ if(d.weak&&d.occurrences>1)throw Error('Nombre homónimo; requiere selección manual.');
+ const old=identity(),oldP=inspectPanes(),oldIds=new Set(oldP.messages.map(e=>e.getAttribute('data-message-id')||e.id).filter(Boolean));
+ if(matchesTarget(old,d)&&oldP.groups.size===1&&!oldP.unresolved&&oldIds.size){
+  // Si el nombre es provisional, exigir también una fila inequívoca en el listado.
+  if(d.thread||matchingRows(mapSnapshot(),d).length===1)return;
+ }
+ const row=await locateTarget(d);if(!row||!await batchReady())throw Error('Detenido');
+ if(!visible(row)||!matchingRows(mapSnapshot(),d).some(r=>r.row===row))throw Error('La fila cambió antes de abrirse.');
+ row.scrollIntoView({block:'nearest',inline:'nearest'});await sleep(180);
+ if(!await batchReady())throw Error('Detenido');
+ if(!visible(row)||!matchingRows(mapSnapshot(),d).some(r=>r.row===row))throw Error('La fila se virtualizó antes de abrirse.');
+ row.click();
+ let previous=null;
+ for(let i=0;i<24;i++){
+  await sleep(500);if(!await batchReady())throw Error('Detenido');
+  const info=identity(),p=inspectPanes();
+  if(!matchesTarget(info,d)||p.groups.size!==1||p.unresolved||!p.messages.length){previous=null;continue;}
+  const pane=[...p.groups.keys()][0],ids=anchorSet(pane);
+  if(!ids.size){previous=null;continue;}
+  // No aceptar un encabezado nuevo con mensajes que todavía pertenecen al chat anterior.
+  if(!matchesTarget(old,d)&&overlaps(oldIds,ids)){previous=null;continue;}
+  if(previous&&previous.pane===pane&&sameAnchors(previous.ids,ids))return;
+  previous={pane,ids};
+ }
+ throw Error('No se verificó el encabezado y los mensajes del chat abierto.');
+}
+function recordBatch(result){
+ batchResults.push(result);GM_setValue(BATCH_STORE,batchResults);
+}
+async function runBatch(){
+ if(active||mapWalking||batchRunning){batchSay('Detenga el proceso activo.');return;}
+ const targets=[...mapChosen].map(k=>mapEntries.get(k)).filter(Boolean);
+ if(!targets.length){batchSay('Seleccione conversaciones en el mapa.');return;}
+ if(!window.confirm('Extraer '+targets.length+' chats seleccionados, uno por uno. Teams cambiará de conversación. Los nombres provisionales se verifican contra el encabezado; los ambiguos se omiten. No navegue durante el proceso. ¿Continuar?'))return;
+ persistMap();batchResults=[];GM_setValue(BATCH_STORE,[]);
+ batchRunning=true;batchPaused=false;batchStop=false;stop=false;
+ updateMapUI();
+ const originalDirection=directionInput.value;
+ try{
+  for(let i=0;i<targets.length;i++){
+   if(!await batchReady())break;
+   const d=targets[i];batchSay((i+1)+'/'+targets.length+' · Abriendo '+d.label);
+   let archive='',result={name:d.label,threadId:d.thread||null,status:'omitido',count:0,archive:'',detail:''};
+   try{
+    await openBatchTarget(d);
+    if(!await batchReady())break;
+    if(!chooseConversation(d))throw Error('No se pudo confirmar la selección.');
+    archive=key;
+    // Recuperar archivos locales anteriores solo si los IDs actuales se solapan.
+    // No vincular archivos por nombre únicamente.
+    const idx=GM_getValue(ARCHIVES,{})||{};
+    for(const [k,v] of Object.entries(idx)){
+     if(k===key||v.host!==selection.identity.host||!equalLabel(v.label,selection.label))continue;
+     const saved=GM_getValue(k,{})||{};
+     if([...selection.anchors].some(id=>Object.prototype.hasOwnProperty.call(saved,id)))mergeMessages(Object.values(saved));
+    }
+    capture(true);save();
+    const sc=pane(),directions=!sc?[]:edgeDistance(sc,1)<=4?['older']:edgeDistance(sc,-1)<=4?['newer']:['older','newer'];
+    let detail=[],ok=true;
+    for(const dir of directions){
+     if(!await batchReady()){ok=false;break;}
+     directionInput.value=dir;batchSay((i+1)+'/'+targets.length+' · '+d.label+' · '+(dir==='older'?'hacia antiguos':'hacia recientes'));
+     await scan();detail.push(runState);
+     if(!runState.startsWith('Recorrido finalizado:')){ok=false;break;}
+    }
+    if(!directions.length)detail.push('Solo mensajes renderizados; sin contenedor desplazable.');
+    result={...result,archive,count:count(),status:batchStop?'detenido':ok?'recorrido finalizado (integridad no confirmada)':'parcial',detail:detail.join(' | ')};
+   }catch(e){result={...result,archive,count:archive?count():0,status:batchStop?'detenido':archive?'parcial':'omitido',detail:e.message};}
+   recordBatch(result);
+   batchSay((i+1)+'/'+targets.length+' · '+result.status+' · '+result.count+' mensajes · '+d.label);
+   // Ante una pérdida de identidad durante la captura, no abrir otro chat automáticamente.
+   if(batchStop||result.detail.includes('Cambio de chat')||result.detail.includes('elemento de navegacion'))break;
+  }
+ }finally{
+  directionInput.value=originalDirection;batchRunning=false;batchPaused=false;batchStop=false;stop=false;
+  updateMapUI();batchSay('Cola detenida/finalizada: '+batchResults.length+' de '+targets.length+' procesados. Registros guardados localmente.');
+ }
+}
+function exportBatch(){
+ const results=batchResults.length?batchResults:GM_getValue(BATCH_STORE,[]);
+ if(!results.length){batchSay('No hay resultados de una extracción masiva.');return;}
+ const a=from.value,b=to.value;
+ const chats=results.map(r=>{
+  const saved=r.archive?(GM_getValue(r.archive,{})||{}):{};
+  const messages=Object.values(saved).filter(m=>{const d=(m.time||m.estimatedTime||'').slice(0,10);return (!a&&!b)||(d&&(!a||d>=a)&&(!b||d<=b));}).sort((x,y)=>(x.time||x.estimatedTime||'').localeCompare(y.time||y.estimatedTime||''));
+  const {archive,...meta}=r;return {...meta,exportedCount:messages.length,messages};
+ });
+ download('Teams_UNAD_Lote_'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify({version:'0.5.1',range:{from:a,to:b},chats},null,2),'application/json;charset=utf-8');
+ batchSay(chats.length+' chats incluidos en el JSON del lote (con estados y mensajes guardados).');
+}
+
+function mapVisible(){
+ if(active||mapWalking||batchRunning){say('Detenga el recorrido activo antes de mapear.');return;}
+ const snap=mapSnapshot(),added=mergeMap(snap);
+ persistMap();updateMapUI();
  mapNote.textContent='Añadidas '+added+' entradas; '+snap.length+' filas detectadas. Desplácese en la lista de Teams y pulse Añadir visibles para ampliar.';
  const signature={rows:snap.length,selectors:[...new Set(snap.map(d=>d.tid||d.row.getAttribute('role')||d.row.tagName))],strong:snap.filter(d=>!d.weak).length};
  console.info('[Teams UNAD] Mapeo estructural',signature);
@@ -550,7 +700,7 @@ function mapScroller(snapshot){
  return full.length===1?full[0]:null;
 }
 async function walkMap(){
- if(active||mapWalking){say('Detenga el recorrido activo antes de mapear.');return;}
+ if(active||mapWalking||batchRunning){say('Detenga el recorrido activo antes de mapear.');return;}
  const snap=mapSnapshot(),sc=mapScroller(snap);
  mergeMap(snap);updateMapUI();
  if(!sc){mapNote.textContent='No se identificó un único panel lateral desplazable. Use Añadir visibles mientras se desplaza manualmente.';return;}
@@ -584,7 +734,7 @@ async function walkMap(){
  }catch(e){reason='Mapeo interrumpido: '+e.message;}
  finally{
   if(visible(sc))sc.scrollTop=start;
-  mapWalking=false;mapNote.textContent=reason+' · '+mapEntries.size+' entradas';updateMapUI();
+  mapWalking=false;persistMap();mapNote.textContent=reason+' · '+mapEntries.size+' entradas';updateMapUI();
  }
 }
 function saveMapSelection(){
@@ -604,23 +754,32 @@ function buildMapPanel(parent){
  for(const v of ['all','Grupal','Individual','Reunión','Sin clasificar']){const o=document.createElement('option');o.value=v;o.textContent=v==='all'?'Todos los tipos':v;mapType.append(o);}
  mapType.onchange=updateMapUI;mapPanel.append(mapType);
  const selectControls=document.createElement('div');selectControls.style.cssText='display:flex;flex-wrap:wrap;gap:5px;margin:6px 0';
- press(selectControls,'Seleccionar mostrados',()=>{for(const [k] of mapFiltered())mapChosen.add(k);updateMapUI();});
- press(selectControls,'Quitar selección',()=>{mapChosen.clear();updateMapUI();});
- press(selectControls,'Limpiar mapa',()=>{if(mapWalking)return;if(window.confirm('¿Limpiar solo el listado de chats? Los mensajes guardados no se eliminan.')){mapEntries.clear();mapChosen.clear();updateMapUI();}});
+ press(selectControls,'Seleccionar mostrados',()=>{if(batchRunning)return;for(const [k] of mapFiltered())mapChosen.add(k);persistMap();updateMapUI();});
+ press(selectControls,'Quitar selección',()=>{if(batchRunning)return;mapChosen.clear();persistMap();updateMapUI();});
+ press(selectControls,'Limpiar mapa',()=>{if(mapWalking||batchRunning)return;if(window.confirm('¿Limpiar solo el listado de chats? Los mensajes guardados no se eliminan.')){mapEntries.clear();mapChosen.clear();persistMap();updateMapUI();}});
  mapPanel.append(selectControls);
  mapSummary=document.createElement('p');mapSummary.style.cssText='font-size:11px;font-weight:bold;margin:6px 0';mapPanel.append(mapSummary);
  mapList=document.createElement('div');mapList.style.cssText='max-height:210px;overflow:auto;overscroll-behavior:contain;border:1px solid #ddd;padding:2px 5px';mapPanel.append(mapList);
  const actions=document.createElement('div');actions.style.cssText='display:flex;gap:5px;flex-wrap:wrap;margin-top:7px';mapPanel.append(actions);
- press(actions,'Guardar selección JSON',saveMapSelection);
- press(actions,'Cerrar mapa',()=>{mapCancel=true;mapPanel.style.display='none';});
- mapNote=document.createElement('p');mapNote.style.cssText='color:#555;font-size:10px;line-height:1.4';mapNote.textContent='Solo mapea la lista; no abre chats ni extrae mensajes. Los nombres sin ID son provisionales. Los grupos cerrados deben expandirse manualmente.';mapPanel.append(mapNote);
+ press(actions,'Guardar selección JSON',()=>{persistMap();saveMapSelection();});
+ const mapFile=document.createElement('input');mapFile.type='file';mapFile.accept='.json,application/json';mapFile.style.display='none';mapFile.onchange=()=>{const file=mapFile.files[0];if(file)importMap(file).catch(e=>{mapNote.textContent=e.message;});mapFile.value='';};actions.append(mapFile);
+ press(actions,'Importar selección JSON',()=>mapFile.click());
+ const batchBox=document.createElement('div');batchBox.style.cssText='border-top:1px solid #ccc;margin-top:8px;padding-top:8px;display:flex;flex-wrap:wrap;gap:5px';
+ const begin=press(batchBox,'Iniciar extracción masiva',runBatch);begin.style.background='#51448a';begin.style.color='white';
+ press(batchBox,'Pausar / Reanudar lote',()=>{if(batchRunning){batchPaused=!batchPaused;batchSay(batchPaused?'Lote pausado':'Lote reanudado');}});
+ press(batchBox,'Detener lote',()=>{if(batchRunning){batchStop=true;stop=true;paused=false;batchPaused=false;batchSay('Deteniendo lote…');}});
+ press(batchBox,'Exportar lote JSON',exportBatch);
+ mapPanel.append(batchBox);
+ batchStatus=document.createElement('p');batchStatus.style.cssText='font-size:11px;font-weight:bold;overflow-wrap:anywhere';batchStatus.textContent='Seleccione chats y pulse Iniciar extracción masiva.';mapPanel.append(batchStatus);
+ press(actions,'Cerrar mapa',()=>{if(batchRunning){batchSay('Detenga el lote antes de cerrar el mapa.');return;}mapCancel=true;persistMap();mapPanel.style.display='none';});
+ mapNote=document.createElement('p');mapNote.style.cssText='color:#555;font-size:10px;line-height:1.4';mapNote.textContent='Los nombres sin ID son provisionales. Los grupos cerrados deben expandirse manualmente. El lote verifica cada encabezado y guarda por separado; no garantiza integridad.';mapPanel.append(mapNote);
  parent.append(mapPanel);updateMapUI();
 }
 function init(){
  if(document.getElementById('unad-teams-exporter-panel'))return;
  root=document.createElement('section');root.id='unad-teams-exporter-panel';root.style.cssText='position:fixed;bottom:0;right:12px;z-index:2147483646;width:345px;max-width:calc(100vw - 24px);max-height:95vh;overflow:auto;border:1px solid #aaa;border-radius:10px 10px 0 0;background:#f6f5fc;color:#222;box-shadow:0 0 18px #0003;font:12px Arial';
  const shadow=root.attachShadow({mode:'closed'});
- const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.5.0';
+ const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.5.1';
  const togg=document.createElement('span');bar.append(togg);shadow.append(bar);
  content=document.createElement('div');content.style.cssText='padding:0 12px 12px';shadow.append(content);
  status=document.createElement('p');status.style.cssText='font-size:11px';content.append(status);
@@ -633,12 +792,12 @@ function init(){
   const option=document.createElement('option');option.value=value;option.textContent=label;directionInput.append(option);
  }
  dirLabel.append(directionInput);content.insertBefore(dirLabel,buttons);
- press(buttons,'Mapear chats',()=>{if(active){say('Detenga la extracción antes de mapear');return;}mapPanel.style.display='block';mapVisible();});
- press(buttons,'Seleccionar chat abierto',()=>{if(mapWalking){say('Detenga el mapeo antes de seleccionar');return;}chooseConversation();});
- press(buttons,'Iniciar / Pausar / Reanudar',()=>{if(mapWalking){say('Detenga el mapeo antes de extraer');return;}return scan();});
- press(buttons,'Detener',()=>{if(!active){say('No hay recorrido activo');return;}stop=true;paused=false;say('Deteniendo...');});
- press(buttons,'Capturar visibles',()=>{if(active){say('Detenga el recorrido antes de la captura manual');return;}const n=capture();say('Captura visible: '+n+' nuevos · '+count()+' guardados');});
- press(buttons,'Recuperar guardado',restoreSaved);
+ press(buttons,'Mapear chats',()=>{if(active||batchRunning){say('Detenga la extracción antes de mapear');return;}mapPanel.style.display='block';restoreMap();mapVisible();});
+ press(buttons,'Seleccionar chat abierto',()=>{if(mapWalking||batchRunning){say('Detenga el proceso activo antes de seleccionar');return;}chooseConversation();});
+ press(buttons,'Iniciar / Pausar / Reanudar',()=>{if(mapWalking||batchRunning){say('Use los controles del lote o detenga el mapeo');return;}return scan();});
+ press(buttons,'Detener',()=>{if(batchRunning){batchStop=true;stop=true;paused=false;batchPaused=false;batchSay('Deteniendo lote…');return;}if(!active){say('No hay recorrido activo');return;}stop=true;paused=false;say('Deteniendo...');});
+ press(buttons,'Capturar visibles',()=>{if(active||batchRunning){say('Detenga el recorrido antes de la captura manual');return;}const n=capture();say('Captura visible: '+n+' nuevos · '+count()+' guardados');});
+ press(buttons,'Recuperar guardado',()=>{if(batchRunning)return;restoreSaved();});
  buildMapPanel(content);
  const dates=document.createElement('div');dates.style.cssText='display:flex;gap:5px;margin:10px 0';content.append(dates);
  for(const [label,start] of [['Desde',true],['Hasta',false]]){const l=document.createElement('label');l.textContent=label+' ';const d=document.createElement('input');d.type='date';d.style.cssText='width:118px;font-size:11px';l.append(d);dates.append(l);if(start)from=d;else to=d;}
