@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Teams UNAD - Exportador de conversaciones
 // @namespace    https://github.com/JuanBiomedico/Moodle-Forum-Toolkit
-// @version      0.4.0
-// @description  Recopilacion incremental, recorrido por historial virtualizado, importacion JSON y evidencias HTML.
+// @version      0.4.1
+// @description  Modo seguro: activacion manual por conversacion, sin observadores globales.
 // @match        https://teams.microsoft.com/*
 // @match        https://teams.cloud.microsoft/*
 // @grant        GM_getValue
@@ -21,7 +21,7 @@ const conversationKey=()=> 'teams-unad-v2:'+location.pathname+':'+conversation()
 function say(s){if(status)status.textContent=s;}
 function count(){return Object.keys(items).length;}
 function save(){GM_setValue(key,items);}
-function load(){const k=conversationKey();if(k!==key){key=k;items=GM_getValue(key,{})||{};runState='Sin recorrido en esta sesion';say('Conversacion detectada');updateMetrics();}}
+function load(){const k=conversationKey();if(k!==key){key=k;items=GM_getValue(key,{})||{};runState='Sin recorrido en esta sesion';say('Conversacion seleccionada: '+conversation());updateMetrics();}}
 function estimate(id){const match=String(id).match(/message-body-(\d{13})/);if(!match)return '';const n=Number(match[1]);return n>1500000000000&&n<2200000000000?new Date(n).toISOString():'';}
 function extractMeta(el){
  let author='',time='';
@@ -68,10 +68,7 @@ function candidates(){
  return arr.sort((a,b)=>(a.clientHeight||0)-(b.clientHeight||0));
 }
 function pane(){return candidates()[0]||null;}
-function setupObserver(){
- observer?.disconnect();observer=new MutationObserver(()=>{if(!active){load();capture();}else capture();});
- observer.observe(document.body,{subtree:true,childList:true,characterData:false});
-}
+function setupObserver(){ /* Deshabilitado deliberadamente: evita ciclos de mutacion de Teams. */ }
 function filtered(){
  const a=from.value,b=to.value;
  return sortMessages().filter(m=>{const d=(m.time||m.estimatedTime||'').slice(0,10);return (!a&&!b)||(d&&(!a||d>=a)&&(!b||d<=b));});
@@ -81,7 +78,7 @@ function download(name,contents,type){
  a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),5000);
 }
 function exportAs(kind){
- load();capture();const arr=filtered();if(!arr.length){say('No hay mensajes en el rango seleccionado');return;}
+ if(!key){say('Seleccione primero el chat abierto');return;}capture();const arr=filtered();if(!arr.length){say('No hay mensajes en el rango seleccionado');return;}
  const base='Teams_UNAD_'+new Date().toISOString().slice(0,10);
  if(kind==='json')download(base+'.json',JSON.stringify({conversation:conversation(),status:runState,range:{from:from.value,to:to.value},messages:arr},null,2),'application/json;charset=utf-8');
  if(kind==='csv'){
@@ -98,7 +95,9 @@ function exportAs(kind){
 function press(parent,label,fn){const b=document.createElement('button');b.textContent=label;b.style.cssText='padding:6px 8px;border:1px solid #aaa;border-radius:6px;background:white;color:#222;cursor:pointer;font:12px Arial';b.onclick=fn;parent.append(b);return b;}
 async function scan(){
  if(active){paused=!paused;say(paused?'Pausado':'Reanudado');return;}
- load();active=true;paused=false;stop=false;runState='En curso';const original=key;
+ if(!key){say('Primero pulse Seleccionar chat abierto');return;}
+ if(conversationKey()!==key){say('El chat cambio: seleccione el chat abierto nuevamente');return;}
+ active=true;paused=false;stop=false;runState='En curso';const original=key;
  let sc=pane();if(!sc){active=false;say('No se identifico un contenedor desplazable. Use Capturar visibles y desplazamiento manual.');return;}
  capture();
  // Primero bajar hasta el extremo reciente; luego subir progresivamente.
@@ -136,7 +135,7 @@ async function importJSON(file){
  try{
   const raw=JSON.parse(await file.text()),arr=Array.isArray(raw)?raw:raw.messages;
   if(!Array.isArray(arr))throw Error('Formato JSON no reconocido');
-  load();let n=0;
+  if(!key){say('Primero seleccione el chat abierto');return;}let n=0;
   for(const m of arr){const id=m.id||m.messageId;if(!id||!m.text&&!m.texto)continue;
    const old=items[id]||{},text=m.text||m.texto;
    items[id]={id,text,author:m.author||old.author||'',time:m.time||old.time||'',estimatedTime:m.estimatedTime||estimate(id)||old.estimatedTime||''};
@@ -148,13 +147,13 @@ async function importJSON(file){
 function init(){
  if(document.getElementById('unad-teams-exporter-panel'))return;
  root=document.createElement('section');root.id='unad-teams-exporter-panel';root.style.cssText='position:fixed;bottom:0;right:12px;z-index:2147483646;width:345px;max-width:calc(100vw - 24px);border:1px solid #aaa;border-radius:10px 10px 0 0;background:#f6f5fc;color:#222;box-shadow:0 0 18px #0003;font:12px Arial';
- const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.4';
+ const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.4.1';
  const togg=document.createElement('span');bar.append(togg);root.append(bar);
  content=document.createElement('div');content.style.cssText='padding:0 12px 12px';root.append(content);
  status=document.createElement('p');status.style.cssText='font-size:11px';content.append(status);
  metrics=document.createElement('p');metrics.style.cssText='font-size:11px;color:#555';content.append(metrics);
  const buttons=document.createElement('div');buttons.style.cssText='display:flex;flex-wrap:wrap;gap:5px';content.append(buttons);
- press(buttons,'Iniciar / Pausar',scan);press(buttons,'Detener',()=>{stop=true;paused=false;say('Deteniendo...');});press(buttons,'Capturar visibles',()=>{load();capture();say('Captura visible realizada');});
+ press(buttons,'Seleccionar chat abierto',()=>{if(active){say('Detenga el recorrido antes de cambiar de chat');return;}load();say('Seleccionado: '+conversation()+' · '+count()+' mensajes guardados');});press(buttons,'Iniciar / Pausar',scan);press(buttons,'Detener',()=>{stop=true;paused=false;say('Deteniendo...');});press(buttons,'Capturar visibles',()=>{if(!key||conversationKey()!==key){say('Seleccione primero el chat abierto');return;}capture();say('Captura visible realizada');});
  const dates=document.createElement('div');dates.style.cssText='display:flex;gap:5px;margin:10px 0';content.append(dates);
  for(const [label,start] of [['Desde',true],['Hasta',false]]){const l=document.createElement('label');l.textContent=label+' ';const d=document.createElement('input');d.type='date';d.style.cssText='width:118px;font-size:11px';l.append(d);dates.append(l);if(start)from=d;else to=d;}
  const exports=document.createElement('div');exports.style.cssText='display:flex;flex-wrap:wrap;gap:5px';content.append(exports);
@@ -165,8 +164,7 @@ function init(){
  const tip=document.createElement('p');tip.style.cssText='font-size:10px;color:#555';tip.textContent='Captura pasiva al desplazarse manualmente. Fechas por ID son estimadas. HTML → abrir y Ctrl+P para PDF.';content.append(tip);
  let collapsed=GM_getValue('teams-unad-collapsed',false);
  function render(){content.style.display=collapsed?'none':'block';togg.textContent=collapsed?'＋':'－';}
- bar.onclick=()=>{collapsed=!collapsed;GM_setValue('teams-unad-collapsed',collapsed);render();};render();document.body.append(root);load();setupObserver();
- setInterval(()=>{if(!active)load();},3500);
+ bar.onclick=()=>{collapsed=!collapsed;GM_setValue('teams-unad-collapsed',collapsed);render();};render();document.body.append(root);say('Inactivo. Abra un chat y pulse Seleccionar chat abierto.');
 }
-if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>setTimeout(init,1500),{once:true});else setTimeout(init,1500);
 })();
