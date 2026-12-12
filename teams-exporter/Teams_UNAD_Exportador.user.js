@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Teams UNAD - Exportador de conversaciones
 // @namespace    https://github.com/JuanBiomedico/Moodle-Forum-Toolkit
-// @version      0.4.4
-// @description  Recorrido bidireccional con parada rapida en extremos y espera pasiva de carga.
+// @version      0.4.5
+// @description  Exportacion independiente HTML y PDF local; recorrido bidireccional.
 // @match        https://teams.microsoft.com/*
 // @match        https://teams.cloud.microsoft/*
 // @grant        GM_getValue
@@ -128,7 +128,7 @@ function restoreSaved(){
 }
 function diagnostic(){
  const info=identity(),p=inspectPanes(),groups=[...p.groups].map(([e,n])=>({tag:e.tagName,tid:e.getAttribute('data-tid')||'',role:e.getAttribute('role')||'',messages:n,top:Math.round(e.scrollTop),height:e.clientHeight,scrollHeight:e.scrollHeight,overflow:getComputedStyle(e).overflowY}));
- const d={version:'0.4.4',rendered:p.messages.length,unresolved:p.unresolved,groups,headerDetected:!!info.title,routeIdDetected:!!info.route,navIdDetected:!!info.navId,navSelected:!!info.navNode,ambiguous:info.ambiguous,selected:!!selection,strong:!!selection?.strong,anchorCount:selection?.anchors.size||0};
+ const d={version:'0.4.5',rendered:p.messages.length,unresolved:p.unresolved,groups,headerDetected:!!info.title,routeIdDetected:!!info.route,navIdDetected:!!info.navId,navSelected:!!info.navNode,ambiguous:info.ambiguous,selected:!!selection,strong:!!selection?.strong,anchorCount:selection?.anchors.size||0};
  console.info('[Teams UNAD] Diagnostico estructural',d);
  say('Diagnostico: '+d.rendered+' mensajes · '+groups.length+' panel(es) · '+p.unresolved+' sin panel · encabezado '+(d.headerDetected?'si':'no')+' · ID '+(d.routeIdDetected||d.navIdDetected?'si':'no')+' · F12 > Consola');
 }
@@ -184,6 +184,122 @@ function download(name,contents,type){
  const url=URL.createObjectURL(new Blob([contents],{type})),a=document.createElement('a');
  a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),5000);
 }
+// PDF 1.4 local: fuentes PDF estándar, texto WinAnsi seleccionable,
+// y líneas rasterizadas localmente cuando contienen caracteres fuera de WinAnsi.
+const PDF_CP1252='€\u0000‚ƒ„…†‡ˆ‰Š‹Œ\u0000Ž\u0000\u0000‘’“”•–—˜™š›œ\u0000žŸ';
+function pdfHex(value){
+ let out='';
+ for(const ch of String(value)){
+  let n=ch.codePointAt(0);
+  if(n<32||(n>=127&&n<160)||n>255){
+   const p=PDF_CP1252.indexOf(ch);
+   if(p<0||ch==='\u0000')return null;
+   n=128+p;
+  }
+  out+=n.toString(16).padStart(2,'0');
+ }
+ return '<'+out+'>';
+}
+function makeLocalPDF(messages,label,state,total){
+ const W=595.28,H=841.89,M=42,R=42,B=52,MAX=W-M-R-8;
+ const enc=new TextEncoder(),ascii=v=>enc.encode(v),objects=[null],pages=[];
+ const reserve=()=>{objects.push(null);return objects.length-1;};
+ const put=(id,v)=>{objects[id]=typeof v==='string'?[ascii(v)]:v;};
+ const stream=(id,dict,bytes)=>put(id,[ascii('<< '+dict+' /Length '+bytes.length+' >>\nstream\n'),bytes,ascii('\nendstream')]);
+ const catalog=reserve(),tree=reserve(),regular=reserve(),bold=reserve();
+ put(regular,'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+ put(bold,'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
+ const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');
+ if(!ctx)throw Error('No se pudo inicializar el generador PDF');
+ const font=(size,strong)=> (strong?'bold ':'')+size+'px Arial, sans-serif';
+ const measure=(t,size,strong)=>{ctx.font=font(size,strong);return ctx.measureText(t).width;};
+ function wrap(value,size,strong,width=MAX){
+  const lines=[];
+  for(const raw of String(value??'').replace(/\r\n?/g,'\n').replace(/\t/g,'    ').split('\n')){
+   let line='';
+   // Palabras largas (p.ej. enlaces) se parten por punto de código.
+   for(const token of raw.match(/\s+|\S+/gu)||[]){
+    if(measure(line+token,size,strong)<=width){line+=token;continue;}
+    if(line.trim()){lines.push(line.trimEnd());line='';}
+    if(!token.trim())continue;
+    for(const ch of token){
+     if(line&&measure(line+ch,size,strong)>width){lines.push(line);line='';}
+     line+=ch;
+    }
+   }
+   lines.push(line.trimEnd());
+  }
+  return lines;
+ }
+ let commands=[],images=[],y=0;
+ const fmt=n=>Number(n.toFixed(2)).toString();
+ function draw(t,x,baseline,size,strong=false,color='0.15 0.15 0.15'){
+  if(!t)return;
+  const hex=pdfHex(t);
+  if(hex!==null){
+   commands.push(color+' rg BT /'+(strong?'F2':'F1')+' '+size+' Tf 1 0 0 1 '+fmt(x)+' '+fmt(H-baseline)+' Tm '+hex+' Tj ET');
+   return;
+  }
+  // Renderizar únicamente esta línea con fuentes del navegador (p.ej. emojis).
+  // El HTML y JSON conservan íntegramente el texto Unicode.
+  const scale=3,width=Math.min(W-x-R,Math.max(1,measure(t,size,strong)+4)),height=size*1.6;
+  canvas.width=Math.ceil(width*scale);canvas.height=Math.ceil(height*scale);
+  ctx.setTransform(scale,0,0,scale,0,0);ctx.fillStyle='#ffffff';ctx.fillRect(0,0,width,height);
+  ctx.font=font(size,strong);ctx.textBaseline='alphabetic';ctx.fillStyle='rgb('+color.split(' ').map(v=>Math.round(Number(v)*255)).join(',')+')';
+  ctx.fillText(t,0,size*1.12);
+  const b64=canvas.toDataURL('image/jpeg',0.94).split(',')[1];
+  const binary=atob(b64),bytes=Uint8Array.from(binary,c=>c.charCodeAt(0)),id=reserve(),name='Im'+(images.length+1);
+  stream(id,'/Type /XObject /Subtype /Image /Width '+canvas.width+' /Height '+canvas.height+' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode',bytes);
+  images.push({id,name});
+  commands.push('q '+fmt(width)+' 0 0 '+fmt(height)+' '+fmt(x)+' '+fmt(H-baseline+size*1.12-height)+' cm /'+name+' Do Q');
+ }
+ function startPage(){
+  commands=[];images=[];y=46;
+  draw('Registro reconstruido de Teams - UNAD',M,y,13,true,'0.30 0.25 0.48');y+=19;
+  for(const l of wrap(label,10,true)){draw(l,M,y,10,true);y+=14;}
+  commands.push('0.8 0.8 0.8 RG 0.6 w '+M+' '+fmt(H-y)+' m '+fmt(W-R)+' '+fmt(H-y)+' l S');y+=19;
+ }
+ function finishPage(){
+  draw('Reconstrucción documental - No es una exportación oficial',M,H-27,8,false,'0.4 0.4 0.4');
+  draw('Página '+(pages.length+1),W-R-53,H-27,8,false,'0.4 0.4 0.4');
+  const content=reserve(),page=reserve();
+  stream(content,'',ascii(commands.join('\n')));
+  const xobjects=images.length?' /XObject << '+images.map(i=>'/'+i.name+' '+i.id+' 0 R').join(' ')+' >>':'';
+  put(page,'<< /Type /Page /Parent '+tree+' 0 R /MediaBox [0 0 '+W+' '+H+'] /Resources << /Font << /F1 '+regular+' 0 R /F2 '+bold+' 0 R >>'+xobjects+' >> /Contents '+content+' 0 R >>');
+  pages.push(page);
+ }
+ function ensure(height){if(y+height>H-B){finishPage();startPage();}}
+ function paragraph(value,size,strong=false,color='0.15 0.15 0.15'){
+  for(const l of wrap(value,size,strong)){ensure(size*1.55);draw(l,M,y,size,strong,color);y+=size*1.45;}
+ }
+ startPage();
+ paragraph('Mensajes: '+messages.length+' de '+total+'. Estado: '+state,9,false,'0.4 0.4 0.4');
+ paragraph('Las fechas derivadas de identificadores son estimadas. Horas según el registro almacenado. El HTML/JSON conserva el texto original.',9,false,'0.4 0.4 0.4');y+=10;
+ for(const [i,m] of messages.entries()){
+  const date=m.time|| (m.estimatedTime?m.estimatedTime+' (estimada)':'Sin fecha');
+  const meta=(i+1)+'. '+(m.author||'Remitente no identificado')+' · '+date;
+  // Mantener al menos encabezado y primera línea juntos. Los mensajes largos pueden paginarse.
+  const metaLines=wrap(meta,10,true);
+  ensure(metaLines.length*14.5+32);
+  paragraph(meta,10,true,'0.30 0.25 0.48');
+  paragraph(m.text,10.5);
+  paragraph(String(m.id||''),8,false,'0.4 0.4 0.4');
+  y+=10;
+ }
+ finishPage();
+ put(tree,'<< /Type /Pages /Count '+pages.length+' /Kids ['+pages.map(p=>p+' 0 R').join(' ')+'] >>');
+ put(catalog,'<< /Type /Catalog /Pages '+tree+' 0 R >>');
+ const chunks=[ascii('%PDF-1.4\n'),Uint8Array.from([37,226,227,207,211,10])],offsets=[0];
+ let length=chunks.reduce((n,a)=>n+a.length,0);
+ function append(v){const bytes=typeof v==='string'?ascii(v):v;chunks.push(bytes);length+=bytes.length;}
+ for(let id=1;id<objects.length;id++){
+  if(!objects[id])throw Error('Objeto PDF incompleto');
+  offsets.push(length);append(id+' 0 obj\n');for(const part of objects[id])append(part);append('\nendobj\n');
+ }
+ const xref=length;
+ append('xref\n0 '+objects.length+'\n0000000000 65535 f \n'+offsets.slice(1).map(n=>String(n).padStart(10,'0')+' 00000 n \n').join('')+'trailer\n<< /Size '+objects.length+' /Root '+catalog+' 0 R >>\nstartxref\n'+xref+'\n%%EOF\n');
+ return new Blob(chunks,{type:'application/pdf'});
+}
 function exportAs(kind){
  if(!key){say('Seleccione primero el chat abierto');return;}const arr=filtered();if(!arr.length){say('No hay mensajes en el rango seleccionado');return;}
  const base='Teams_UNAD_'+new Date().toISOString().slice(0,10);
@@ -192,12 +308,13 @@ function exportAs(kind){
   const q=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
   download(base+'.csv',['id,author,time,estimatedTime,text',...arr.map(m=>[m.id,m.author,m.time,m.estimatedTime,m.text].map(q).join(','))].join('\r\n'),'text/csv;charset=utf-8');
  }
+ if(kind==='pdf')download(base+'.pdf',makeLocalPDF(arr,conversation(),runState,count()),'application/pdf');
  if(kind==='html'){
   const cards=arr.map(m=>'<article><div class="meta">'+esc(m.author||'Remitente no identificado')+' · '+esc(m.time||((m.estimatedTime||'').replace('T',' ').slice(0,16)+' (estimada)'))+'</div><div class="msg">'+esc(m.text)+'</div><small>'+esc(m.id)+'</small></article>').join('');
   const html='<!doctype html><html lang="es"><meta charset="utf-8"><title>Evidencias Teams UNAD</title><style>body{font:14px Arial;max-width:850px;margin:30px auto;color:#252525}article{break-inside:avoid;border:1px solid #ddd;border-radius:10px;padding:13px;margin:12px 0}.meta{font-weight:bold;color:#51448a}.msg{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45;margin:9px 0}small,.note{color:#777;font-size:11px}@page{size:A4;margin:16mm}@media print{body{margin:0}}</style><h2>Registro reconstruido de Teams – UNAD</h2><p>'+esc(conversation())+'</p><p class="note">Mensajes: '+arr.length+' de '+count()+'. Estado: '+esc(runState)+'. No es exportacion oficial. Las fechas por ID son estimadas y pueden no coincidir con la fecha de envio.</p>'+cards+'</html>';
   download(base+'.html',html,'text/html;charset=utf-8');
  }
- say(arr.length+' mensajes exportados; para PDF abra HTML y use Ctrl+P');
+ say(arr.length+' mensajes exportados en '+kind.toUpperCase());
 }
 function press(parent,label,fn){const b=document.createElement('button');b.textContent=label;b.style.cssText='padding:6px 8px;border:1px solid #aaa;border-radius:6px;background:white;color:#222;cursor:pointer;font:12px Arial';b.type='button';b.onclick=()=>{try{Promise.resolve(fn()).catch(e=>say('Error: '+e.message));}catch(e){say(e.message);}};parent.append(b);return b;}
 // Paso deliberadamente menor que media pantalla; permite solapamiento incluso en vistas pequeñas.
@@ -317,7 +434,7 @@ function init(){
  if(document.getElementById('unad-teams-exporter-panel'))return;
  root=document.createElement('section');root.id='unad-teams-exporter-panel';root.style.cssText='position:fixed;bottom:0;right:12px;z-index:2147483646;width:345px;max-width:calc(100vw - 24px);border:1px solid #aaa;border-radius:10px 10px 0 0;background:#f6f5fc;color:#222;box-shadow:0 0 18px #0003;font:12px Arial';
  const shadow=root.attachShadow({mode:'closed'});
- const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.4.4';
+ const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.4.5';
  const togg=document.createElement('span');bar.append(togg);shadow.append(bar);
  content=document.createElement('div');content.style.cssText='padding:0 12px 12px';shadow.append(content);
  status=document.createElement('p');status.style.cssText='font-size:11px';content.append(status);
@@ -338,11 +455,11 @@ function init(){
  const dates=document.createElement('div');dates.style.cssText='display:flex;gap:5px;margin:10px 0';content.append(dates);
  for(const [label,start] of [['Desde',true],['Hasta',false]]){const l=document.createElement('label');l.textContent=label+' ';const d=document.createElement('input');d.type='date';d.style.cssText='width:118px;font-size:11px';l.append(d);dates.append(l);if(start)from=d;else to=d;}
  const exports=document.createElement('div');exports.style.cssText='display:flex;flex-wrap:wrap;gap:5px';content.append(exports);
- press(exports,'JSON',()=>exportAs('json'));press(exports,'CSV',()=>exportAs('csv'));press(exports,'HTML → PDF',()=>exportAs('html'));
+ press(exports,'JSON',()=>exportAs('json'));press(exports,'CSV',()=>exportAs('csv'));press(exports,'HTML',()=>exportAs('html'));press(exports,'PDF',()=>exportAs('pdf'));
  const fileInput=document.createElement('input');fileInput.type='file';fileInput.accept='.json,application/json';fileInput.style.display='none';fileInput.onchange=()=>{if(fileInput.files[0])importJSON(fileInput.files[0]);fileInput.value='';};content.append(fileInput);
  press(exports,'Importar JSON',()=>fileInput.click());
  press(exports,'Diagnostico',diagnostic);
- const tip=document.createElement('p');tip.style.cssText='font-size:10px;color:#555';tip.textContent='El recorrido empieza donde estas y termina en un extremo estable. No cambies de chat durante la captura. Exportar solo usa registros guardados. HTML → Ctrl+P.';content.append(tip);
+ const tip=document.createElement('p');tip.style.cssText='font-size:10px;color:#555';tip.textContent='El recorrido empieza donde estas y termina en un extremo estable. No cambies de chat durante la captura. Exportar solo usa registros guardados. HTML y PDF se descargan por separado.';content.append(tip);
  let collapsed=GM_getValue('teams-unad-v042-collapsed',true);
  function render(){content.style.display=collapsed?'none':'block';togg.textContent=collapsed?'＋':'－';}
  bar.onclick=()=>{collapsed=!collapsed;GM_setValue('teams-unad-v042-collapsed',collapsed);render();};render();document.body.append(root);say('Inactivo. Abra un chat y pulse Seleccionar chat abierto.');updateMetrics();
