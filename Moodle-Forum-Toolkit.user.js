@@ -659,7 +659,8 @@ const MAIL_EVIDENCE_DROP=new Set('script style iframe frame frameset object embe
 
 function mailEvidenceUrl(raw,base,localOnly=false){
   try{
-    const u=new URL(String(raw||''),base);
+    const value=String(raw||'').trim();if(!value)return '';
+    const u=new URL(value,base);
     if(!['https:','http:'].includes(u.protocol)||u.username||u.password)return '';
     if(localOnly&&u.origin!==location.origin)return '';
     return u.href;
@@ -747,7 +748,9 @@ function mailEvidenceSources(node){
   const src=node.getAttribute('src')||'',lazy=node.getAttribute('data-src')||node.getAttribute('data-original')||'';
   const set=(node.getAttribute('srcset')||node.getAttribute('data-srcset')||'').split(',').map(x=>x.trim().match(/^(\S+)\s+(\d+(?:\.\d+)?)(w|x)$/)).filter(Boolean);
   set.sort((a,b)=>Number(b[2])*(b[3]==='x'?1000:1)-Number(a[2])*(a[3]==='x'?1000:1));
-  return [...new Set([...set.map(x=>x[1]),lazy,src].filter(Boolean))];
+  const original=node.closest('a')?.getAttribute('href')||'';
+  const linked=/\/(?:pluginfile|draftfile|file|tokenpluginfile)\.php(?:\/|\?|$)|\.(?:png|jpe?g|gif|webp)(?:[?#]|$)/i.test(original)?original:'';
+  return [...new Set([linked,...set.map(x=>x[1]),lazy,src].filter(Boolean))];
 }
 async function mailEvidenceSafeHtml(html,base,ctx){
   const template=document.createElement('template');template.innerHTML=String(html||'');
@@ -801,13 +804,20 @@ async function mailEvidenceCard(m,d,ctx){
     const href=mailEvidenceUrl(f.fileurl||f.url,base);
     const name=clean(f.filename||f.name||'Adjunto');
     attachments+='<li>'+(href?'<a target="_blank" rel="noopener noreferrer" href="'+esc(href)+'">'+esc(name)+'</a>':esc(name)+' (enlace no disponible)')+'</li>';
-    if(href&&/\.(png|jpe?g|gif|webp)$/i.test(name)&&!ctx.seen.has(href)){
+    if(href&&(/\.(png|jpe?g|gif|webp)$/i.test(name)||ALLOWED_IMAGE_TYPES.has(String(f.mimetype||f.type||'').toLowerCase()))&&!ctx.seen.has(href)){
       try{const data=await mailEvidenceImage(href,base,ctx);attachments+='<li><img alt="'+esc(name)+'" src="'+esc(data)+'"></li>';}
       catch(e){ctx.omitted++;attachments+='<li class="missing">Imagen adjunta no recuperada: '+esc(e.message)+'</li>';}
     }
   }
-  const refs=(d.references||[]).filter(x=>/^\d+$/.test(String(x.id))).map(x=>'<li>ID '+esc(x.id)+' · '+esc(x.sender?.fullname||'')+' · '+esc(x.subject||'')+' · '+esc(x.fulltime||x.shorttime||'')+'</li>').join('');
-  return '<article id="m-'+esc(m.courseId)+'-'+esc(m.direction)+'-'+esc(m.id)+'"><header><strong>'+esc(m.subject)+'</strong><div>'+esc(m.courseName)+' · '+(m.direction==='sent'?'Enviado':'Recibido')+' · ID '+esc(m.id)+'</div><div>Fecha: '+esc(m.date||'No disponible')+' · De: '+esc(d.sender?.fullname||m.sender)+'</div><div>Para: '+esc(mailEvidenceRecipients(d.recipients||m.recipients))+'</div><a target="_blank" rel="noopener noreferrer" href="'+esc(base)+'">Abrir en Moodle</a></header><section class="body">'+body+'</section>'+(attachments?'<section><strong>Adjuntos</strong><ul>'+attachments+'</ul></section>':'')+(refs?'<section><strong>Referencias de Moodle</strong><ul>'+refs+'</ul></section>':'')+'</article>';
+  const refLabel=x=>'ID '+esc(x.id)+' · '+esc(x.sender?.fullname||'')+' · '+esc(x.subject||'')+' · '+esc(x.fulltime||x.shorttime||'');
+  const refs=(d.references||[]).filter(x=>/^\d+$/.test(String(x.id))).map(x=>{
+    const target=ctx.targetIndex.get(m.courseId+':'+String(x.id));
+    const label=refLabel(x);
+    return '<li>'+(target?'<a href="#m-'+esc(target.courseId)+'-'+esc(target.direction)+'-'+esc(target.id)+'">'+label+'</a>':label)+'</li>';
+  }).join('');
+  const related=[...(ctx.links.get(ctx.rowKey(m))||[])].map(k=>ctx.targetByKey.get(k)).filter(Boolean)
+    .map(x=>'<li><a href="#m-'+esc(x.courseId)+'-'+esc(x.direction)+'-'+esc(x.id)+'">'+esc(x.direction==='sent'?'Respuesta enviada':'Correo recibido')+' · ID '+esc(x.id)+' · '+esc(x.subject)+'</a></li>').join('');
+  return '<article id="m-'+esc(m.courseId)+'-'+esc(m.direction)+'-'+esc(m.id)+'"><header><strong>'+esc(m.subject)+'</strong><div>'+esc(m.courseName)+' · '+(m.direction==='sent'?'Enviado':'Recibido')+' · ID '+esc(m.id)+'</div><div>Fecha: '+esc(m.date||'No disponible')+' · De: '+esc(d.sender?.fullname||m.sender)+'</div><div>Para: '+esc(mailEvidenceRecipients(d.recipients||m.recipients))+'</div><a target="_blank" rel="noopener noreferrer" href="'+esc(base)+'">Abrir en Moodle</a></header><section class="body">'+body+'</section>'+(attachments?'<section><strong>Adjuntos</strong><ul>'+attachments+'</ul></section>':'')+(refs?'<section><strong>Referencias de Moodle</strong><ul>'+refs+'</ul></section>':'')+(related?'<section><strong>Correos vinculados en esta exportación</strong><ul>'+related+'</ul></section>':'')+'</article>';
 }
 function mailEvidenceDocument(cards,summary,errors){
   return ['<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'"><title>Evidencias de correo Moodle</title><style>',
@@ -831,7 +841,7 @@ function showMailCenter(){
   const native=linkButton('Correo nativo',internalMailInboxUrl(),COLOR.gray);
   head.append(title,refresh,verify,exportBtn,config,bcc,native,close);
   const note=document.createElement('div');note.style.cssText='margin:8px 0;color:#555;font-size:12px;';
-  note.textContent='Se consultan las aulas activas sin modificar la lectura. Marque correos como leídos desde la lista, individualmente o por selección. El estado de respuesta se verifica por separado.';
+  note.textContent='Se consultan las aulas activas sin modificar la lectura. La selección Evidencia es independiente de Marcar como leído y se conserva al cambiar filtros y páginas. Las imágenes originales se recuperan hasta el límite elegido (256 MiB en conjunto); las no recuperadas se indican en el documento.';
   const counts=document.createElement('div');counts.style.cssText='padding:9px;background:#eef3f8;border:1px solid #d9e0e8;border-radius:5px;margin-bottom:8px;';
   const filters=document.createElement('div');filters.style.cssText='display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;';
   const makeSelect=(entries)=>{const s=document.createElement('select');s.style.cssText='max-width:350px;padding:7px;border:1px solid #aaa;border-radius:4px;';for(const [v,l] of entries){const o=document.createElement('option');o.value=v;o.textContent=l;s.appendChild(o);}return s;};
@@ -1188,6 +1198,7 @@ function showMailCenter(){
       }
       const targets=mailEvidenceChoose(rows,keys,mode,links);
       if(!targets.length)throw Error('No hay correos que coincidan con el alcance y modo de exportación.');
+      ctx.targetIndex=new Map(targets.map(m=>[m.courseId+':'+m.id,m]));ctx.targetByKey=new Map(targets.map(m=>[rowKey(m),m]));ctx.links=links;ctx.rowKey=rowKey;
       for(let i=0;i<targets.length;i++){
         if(!ctx.active())throw Error('Exportación cancelada.');
         const m=targets[i];say('Exportando '+(i+1)+'/'+targets.length+' · '+m.courseName+' · '+ctx.images+' imágenes · '+(ctx.bytes/MAIL_EVIDENCE_MIB).toFixed(1)+' MiB');
