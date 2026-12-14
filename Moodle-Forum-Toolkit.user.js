@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         Moodle Forum Toolkit - Gestor y Consolidador de Foros
 // @namespace    moodle-forum-toolkit
-// @version      1.18.18
+// @version      1.18.21
 // @description  Herramientas docentes para foros, correo interno y apoyo a la calificación en Moodle, siempre bajo acción explícita del tutor.
 // @author       Juan Pablo Moreno Ortiz
 // @license      MIT
 // @homepageURL  https://github.com/JuanBiomedico/Moodle-Forum-Toolkit
 // @supportURL   https://github.com/JuanBiomedico/Moodle-Forum-Toolkit/issues
-// @downloadURL  https://raw.githubusercontent.com/JuanBiomedico/Moodle-Forum-Toolkit/main/Moodle-Forum-Toolkit.user.js
-// @updateURL  https://raw.githubusercontent.com/JuanBiomedico/Moodle-Forum-Toolkit/main/Moodle-Forum-Toolkit.user.js
+// @downloadURL  https://raw.githubusercontent.com/JuanBiomedico/Moodle-Forum-Toolkit/development/Moodle-Forum-Toolkit.user.js
+// @updateURL  https://raw.githubusercontent.com/JuanBiomedico/Moodle-Forum-Toolkit/development/Moodle-Forum-Toolkit.user.js
 // @match        *://*/mod/forum/view.php*
 // @match        *://*/mod/forum/post.php*
 // @match        *://*/*/mod/forum/view.php*
@@ -49,7 +49,7 @@
 
 if (window.frameElement?.dataset?.mftUploader === '1') return;
 
-const VERSION = '1.18.18';
+const VERSION = '1.18.21';
 const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 const AUTHOR = 'Juan Pablo Moreno Ortiz';
 const DONATION_KEY = '@moreno3666';
@@ -650,6 +650,175 @@ async function mailCenterConfirmSent(original,id,body,subject,api=mailCenterApi,
   throw new Error(lastError);
 }
 
+
+/* ========================= Evidencias de correo: lectura y exportación local ========================= */
+const MAIL_EVIDENCE_MIB=1024*1024;
+const MAIL_EVIDENCE_TOTAL=256*MAIL_EVIDENCE_MIB;
+const MAIL_EVIDENCE_TAGS=new Set('p div span br hr b strong i em u s strike del ins mark small sub sup h1 h2 h3 h4 h5 h6 ul ol li dl dt dd blockquote pre code table thead tbody tfoot tr th td caption a img figure figcaption center'.split(' '));
+const MAIL_EVIDENCE_DROP=new Set('script style iframe frame frameset object embed applet svg math template form input button select textarea link meta base audio video source picture canvas noscript'.split(' ').filter(x=>x!=='picture'));
+
+function mailEvidenceUrl(raw,base,localOnly=false){
+  try{
+    const u=new URL(String(raw||''),base);
+    if(!['https:','http:'].includes(u.protocol)||u.username||u.password)return '';
+    if(localOnly&&u.origin!==location.origin)return '';
+    return u.href;
+  }catch{return '';}
+}
+function mailEvidenceAuthorMatch(m,author,includeOwn){
+  if(author==='all'||m.senderId===author)return true;
+  return includeOwn&&m.direction==='sent'&&m.recipients.some(x=>String(x.id)===author);
+}
+function mailEvidenceChoose(rows,keys,mode,links){
+  const map=new Map(rows.map(m=>[m.courseId+':'+m.direction+':'+m.id,m]));
+  const chosen=new Set();
+  for(const key of keys){
+    const m=map.get(key);if(!m)continue;
+    if(mode==='sent'&&m.direction!=='sent')continue;
+    if(['received','linked'].includes(mode)&&m.direction!=='received')continue;
+    if(mode==='linked'&&!links.get(key)?.size)continue;
+    chosen.add(key);
+    if(mode==='linked'||mode==='all')for(const k of links.get(key)||[])if(map.has(k))chosen.add(k);
+  }
+  return [...chosen].map(k=>map.get(k)).sort((a,b)=>a.time-b.time||Number(a.id)-Number(b.id));
+}
+function mailEvidenceMime(bytes){
+  if(bytes.length>=8&&[137,80,78,71,13,10,26,10].every((x,i)=>bytes[i]===x))return 'image/png';
+  if(bytes[0]===255&&bytes[1]===216&&bytes[2]===255)return 'image/jpeg';
+  const str=(a,b)=>String.fromCharCode(...bytes.subarray(a,b));
+  if(['GIF87a','GIF89a'].includes(str(0,6)))return 'image/gif';
+  if(str(0,4)==='RIFF'&&str(8,12)==='WEBP')return 'image/webp';
+  return '';
+}
+async function mailEvidenceReadResponse(response,limit){
+  const size=Number(response.headers.get('content-length'));
+  if(size>limit)throw Error('Supera el límite de tamaño.');
+  if(!response.body?.getReader)throw Error('El navegador no permite descarga acotada.');
+  const reader=response.body.getReader(),chunks=[];let total=0;
+  try{
+    for(;;){
+      const {value,done}=await reader.read();if(done)break;
+      total+=value.byteLength;
+      if(total>limit)throw Error('Supera el límite de tamaño.');
+      chunks.push(value);
+    }
+    return new Blob(chunks);
+  }finally{try{await reader.cancel();}catch{}reader.releaseLock();}
+}
+function mailEvidenceDataUrl(blob){
+  return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result));reader.onerror=()=>reject(Error('No se pudo codificar la imagen.'));reader.readAsDataURL(blob);});
+}
+async function mailEvidenceImage(raw,base,ctx){
+  const remaining=Math.min(ctx.limit,MAIL_EVIDENCE_TOTAL-ctx.bytes);
+  if(remaining<=0)throw Error('Presupuesto total de imágenes agotado.');
+  let blob;
+  const data=String(raw||'').match(/^data:image\/(?:png|jpeg|gif|webp);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if(data){
+    const encoded=data[1].replace(/\s/g,'');
+    if(encoded.length>4*Math.ceil(remaining/3))throw Error('Imagen Base64 demasiado grande.');
+    const decoded=atob(encoded);if(decoded.length>remaining)throw Error('Supera el límite de tamaño.');
+    blob=new Blob([Uint8Array.from(decoded,c=>c.charCodeAt(0))]);
+  }else{
+    const href=mailEvidenceUrl(raw,base,true);
+    if(!href)throw Error('Imagen externa o dirección no disponible.');
+    const u=new URL(href);
+    if(!/\/(?:pluginfile|draftfile|file|tokenpluginfile)\.php(?:\/|$)/i.test(u.pathname)&&!/\.(?:png|jpe?g|gif|webp)$/i.test(u.pathname))
+      throw Error('La dirección no corresponde a un archivo de imagen reconocible.');
+    const cached=ctx.cache.get(href);
+    if(cached){
+      if(cached.size>remaining)throw Error('Supera el presupuesto restante.');
+      ctx.bytes+=cached.size;ctx.images++;return cached.data;
+    }
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),60000);
+    try{
+      const response=await fetch(href,{credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal});
+      if(!response.ok)throw Error('HTTP '+response.status);
+      blob=await mailEvidenceReadResponse(response,remaining);
+    }finally{clearTimeout(timer);}
+  }
+  if(!blob.size||blob.size>remaining)throw Error('Tamaño de imagen no válido.');
+  const mime=mailEvidenceMime(new Uint8Array(await blob.slice(0,12).arrayBuffer()));
+  if(!mime)throw Error('Formato no admitido o respuesta no es una imagen.');
+  const encoded=await mailEvidenceDataUrl(blob.slice(0,blob.size,mime));
+  if(!data)ctx.cache.set(mailEvidenceUrl(raw,base,true),{size:blob.size,data:encoded});
+  ctx.bytes+=blob.size;ctx.images++;return encoded;
+}
+function mailEvidenceSources(node){
+  const src=node.getAttribute('src')||'',lazy=node.getAttribute('data-src')||node.getAttribute('data-original')||'';
+  const set=(node.getAttribute('srcset')||node.getAttribute('data-srcset')||'').split(',').map(x=>x.trim().match(/^(\S+)\s+(\d+(?:\.\d+)?)(w|x)$/)).filter(Boolean);
+  set.sort((a,b)=>Number(b[2])*(b[3]==='x'?1000:1)-Number(a[2])*(a[3]==='x'?1000:1));
+  return [...new Set([...set.map(x=>x[1]),lazy,src].filter(Boolean))];
+}
+async function mailEvidenceSafeHtml(html,base,ctx){
+  const template=document.createElement('template');template.innerHTML=String(html||'');
+  const out=document.createElement('div');
+  const walk=async(node,parent)=>{
+    if(!ctx.active())throw Error('Exportación cancelada.');
+    if(node.nodeType===3){parent.appendChild(document.createTextNode(node.nodeValue));return;}
+    if(node.nodeType!==1)return;
+    const tag=node.localName.toLowerCase();
+    if(MAIL_EVIDENCE_DROP.has(tag))return;
+    if(tag==='img'){
+      const sources=mailEvidenceSources(node);let problem='No se encontró una fuente.';
+      for(const src of sources){
+        try{
+          const value=await mailEvidenceImage(src,base,ctx);
+          const img=document.createElement('img');img.src=value;img.alt=node.getAttribute('alt')||'Imagen del mensaje';
+          parent.appendChild(img);for(const source of sources)ctx.seen.add(mailEvidenceUrl(source,base,true)||source);return;
+        }catch(e){problem=e.message;}
+      }
+      ctx.omitted++;
+      const msg=document.createElement('span');msg.className='missing';msg.textContent='[Imagen no recuperada: '+problem+']';parent.appendChild(msg);
+      const href=sources.map(x=>mailEvidenceUrl(x,base)).find(Boolean);
+      if(href){const a=document.createElement('a');a.href=href;a.textContent=' Abrir imagen original';a.target='_blank';a.rel='noopener noreferrer';parent.appendChild(a);}
+      return;
+    }
+    if(!MAIL_EVIDENCE_TAGS.has(tag)){for(const child of node.childNodes)await walk(child,parent);return;}
+    const el=document.createElement(tag);
+    if(tag==='a'){
+      const href=mailEvidenceUrl(node.getAttribute('href'),base);
+      if(href){el.href=href;el.target='_blank';el.rel='noopener noreferrer';}
+    }
+    for(const attr of ['colspan','rowspan','start']){
+      const v=node.getAttribute(attr);if(v&&/^\d{1,3}$/.test(v))el.setAttribute(attr,v);
+    }
+    for(const prop of ['textAlign','fontWeight','fontStyle','textDecorationLine','color','backgroundColor']){
+      const val=node.style?.[prop];if(val&&/^[#a-zA-Z0-9(),. %\-]+$/.test(val)&&!/[()]/.test(val.replace(/rgba?\([\d., %]+\)/g,'')))el.style[prop]=val;
+    }
+    parent.appendChild(el);for(const child of node.childNodes)await walk(child,el);
+  };
+  for(const child of template.content.childNodes)await walk(child,out);
+  return out.innerHTML;
+}
+function mailEvidenceRecipients(list){return (list||[]).map(x=>clean(x.fullname||x.name||('ID '+x.id))+(x.type?' ('+x.type+')':'')).join('; ');}
+async function mailEvidenceCard(m,d,ctx){
+  const base=mailCenterNativeUrl(m);ctx.seen=new Set();
+  let body=await mailEvidenceSafeHtml(d.content,base,ctx);
+  if(!body.trim())body='<p>(Sin texto visible)</p>';
+  let attachments='';
+  for(const f of d.attachments||[]){
+    if(!ctx.active())throw Error('Exportación cancelada.');
+    const href=mailEvidenceUrl(f.fileurl||f.url,base);
+    const name=clean(f.filename||f.name||'Adjunto');
+    attachments+='<li>'+(href?'<a target="_blank" rel="noopener noreferrer" href="'+esc(href)+'">'+esc(name)+'</a>':esc(name)+' (enlace no disponible)')+'</li>';
+    if(href&&/\.(png|jpe?g|gif|webp)$/i.test(name)&&!ctx.seen.has(href)){
+      try{const data=await mailEvidenceImage(href,base,ctx);attachments+='<li><img alt="'+esc(name)+'" src="'+esc(data)+'"></li>';}
+      catch(e){ctx.omitted++;attachments+='<li class="missing">Imagen adjunta no recuperada: '+esc(e.message)+'</li>';}
+    }
+  }
+  const refs=(d.references||[]).filter(x=>/^\d+$/.test(String(x.id))).map(x=>'<li>ID '+esc(x.id)+' · '+esc(x.sender?.fullname||'')+' · '+esc(x.subject||'')+' · '+esc(x.fulltime||x.shorttime||'')+'</li>').join('');
+  return '<article id="m-'+esc(m.courseId)+'-'+esc(m.direction)+'-'+esc(m.id)+'"><header><strong>'+esc(m.subject)+'</strong><div>'+esc(m.courseName)+' · '+(m.direction==='sent'?'Enviado':'Recibido')+' · ID '+esc(m.id)+'</div><div>Fecha: '+esc(m.date||'No disponible')+' · De: '+esc(d.sender?.fullname||m.sender)+'</div><div>Para: '+esc(mailEvidenceRecipients(d.recipients||m.recipients))+'</div><a target="_blank" rel="noopener noreferrer" href="'+esc(base)+'">Abrir en Moodle</a></header><section class="body">'+body+'</section>'+(attachments?'<section><strong>Adjuntos</strong><ul>'+attachments+'</ul></section>':'')+(refs?'<section><strong>Referencias de Moodle</strong><ul>'+refs+'</ul></section>':'')+'</article>';
+}
+function mailEvidenceDocument(cards,summary,errors){
+  return ['<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'"><title>Evidencias de correo Moodle</title><style>',
+  '*{box-sizing:border-box}body{font:14px/1.5 Arial,sans-serif;color:#18202a;background:#eef2f6;margin:0;padding:20px}main{max-width:960px;margin:auto}h1{font-size:24px;margin:0 0 8px}article{background:white;border:1px solid #c5cdd6;border-radius:8px;margin:14px 0;padding:16px;overflow-wrap:anywhere}header{border-bottom:1px solid #c5cdd6;padding-bottom:10px;margin-bottom:12px;color:#344054}header strong{font-size:17px;color:#18202a}a{color:#145a91}img{max-width:100%;height:auto;display:block;margin:8px auto;break-inside:avoid}table{max-width:100%;border-collapse:collapse}td,th{padding:4px;border:1px solid #ccc}pre{white-space:pre-wrap}blockquote{border-left:3px solid #ccc;padding-left:12px}.missing{color:#8b352b}.summary{background:white;padding:14px;border-radius:8px}@page{size:A4;margin:12mm}@media print{body{background:white;padding:0}main{max-width:none}article{border-radius:0;margin:8px 0;box-shadow:none}header{break-inside:avoid}img{max-height:240mm;object-fit:contain}a{color:#333}}',
+  '</style></head><body><main><div class="summary"><h1>Evidencias de correo Moodle</h1><div>'+esc(summary)+'</div>'+(errors.length?'<p class="missing">Advertencias:</p><ul>'+errors.map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul>':'')+'</div>',...cards,'</main></body></html>'];
+}
+function mailEvidenceDownload(parts){
+  const url=URL.createObjectURL(new Blob(parts,{type:'text/html;charset=utf-8'})),a=document.createElement('a');
+  a.href=url;a.download='MFT-evidencias-correo-'+new Date().toISOString().slice(0,10)+'.html';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),120000);
+}
+
 function showMailCenter(){
   const previous=document.getElementById('mft-mail-center');
   if(previous){previous.style.display='flex';return;}
@@ -670,23 +839,34 @@ function showMailCenter(){
   const folder=makeSelect([['received','Recibidos'],['sent','Enviados'],['all','Recibidos y enviados']]);
   const state=makeSelect([['all','Todos los estados'],['unread','No leídos'],['read','Leídos'],['answered','Con respuesta vinculada'],['pending','Sin respuesta localizada'],['unknown','Sin verificar'],['overdue','Sin respuesta · más de 48 h'],['attachments','Con adjuntos']]);
   const search=document.createElement('input');search.placeholder='Buscar remitente, asunto, destinatario…';search.style.cssText='flex:1;min-width:180px;padding:7px;';
-  filters.append(courseFilter,folder,state,search);
+  const authorFilter=makeSelect([['all','Todos los autores']]);
+  const includeOwn=document.createElement('input');includeOwn.type='checkbox';includeOwn.checked=true;
+  const ownLabel=document.createElement('label');ownLabel.append(includeOwn,document.createTextNode(' Incluir mis enviados al autor (según bandeja)'));
+  filters.append(courseFilter,folder,state,authorFilter,ownLabel,search);
   const selectionBar=document.createElement('div');selectionBar.style.cssText='display:flex;gap:7px;align-items:center;flex-wrap:wrap;padding:7px 0;margin-bottom:5px;border-bottom:1px solid #ddd;';
   const selectPage=button('Seleccionar no leídos de esta página',COLOR.gray),selectFiltered=button('Seleccionar no leídos filtrados',COLOR.gray),clearSelected=button('Limpiar selección'),markSelected=button('Marcar seleccionados como leídos',COLOR.green),selectionCount=document.createElement('span');
   selectionCount.style.cssText='font-size:12px;color:#555;';
   selectionBar.append(selectPage,selectFiltered,clearSelected,markSelected,selectionCount);
+  const evidenceBar=document.createElement('div');evidenceBar.style.cssText='display:flex;gap:7px;align-items:center;flex-wrap:wrap;padding:7px 0;margin-bottom:5px;border-bottom:1px solid #ddd;';
+  const evPage=button('Seleccionar página',COLOR.gray),evFiltered=button('Seleccionar filtrados',COLOR.gray),evClear=button('Limpiar evidencias',COLOR.gray),evCount=document.createElement('span');
+  const evScope=makeSelect([['filtered','Vista filtrada'],['selected','Seleccionados'],['all','Todos los correos cargados']]);
+  const evMode=makeSelect([['all','Recibidos y enviados + vínculos'],['sent','Solo enviados'],['received','Solo recibidos'],['linked','Recibidos con respuesta vinculada']]);
+  const evLimit=makeSelect([['8','8 MiB / imagen'],['32','32 MiB / imagen'],['64','64 MiB / imagen']]);evLimit.value='32';
+  const evHtml=button('Descargar HTML',COLOR.blue),evPdf=button('Imprimir / PDF',COLOR.purple);
+  const evHeading=document.createElement('strong');evHeading.textContent='Exportar evidencias HTML / PDF';
+  evidenceBar.append(evHeading,evPage,evFiltered,evClear,evCount,evScope,evMode,evLimit,evHtml,evPdf);
   const status=document.createElement('div');status.style.cssText='font-size:12px;line-height:1.4;margin-bottom:8px;white-space:pre-line;';
   const list=document.createElement('div');list.style.cssText='flex:1;overflow:auto;border-top:1px solid #ddd;';
   const footer=document.createElement('div');footer.style.cssText='display:flex;gap:8px;align-items:center;padding-top:8px;';
   const prev=button('Anterior'),next=button('Siguiente'),pageLabel=document.createElement('span');footer.append(prev,pageLabel,next);
-  box.append(head,note,counts,filters,selectionBar,status,list,footer);ov.appendChild(box);document.body.appendChild(ov);
+  box.append(head,note,counts,filters,selectionBar,evidenceBar,status,list,footer);ov.appendChild(box);document.body.appendChild(ov);
   let rows=[],courses=[],pageIndex=0,visiblePageRows=[],loading=false,writing=false,disposed=false;
   const errors=[],completeSent=new Set(),detailCache=new Map(),drafts=new Map(),uncertain=new Map(),confirmedReplies=new Map(),expanded=new Set();
   const rowKey=m=>m.courseId+':'+m.direction+':'+m.id;
-  const selectedRead=new Set();
+  const selectedRead=new Set(),selectedEvidence=new Set();
   const active=()=>!disposed&&ov.isConnected;
   const setBusy=v=>{loading=v;refresh.disabled=v||writing;verify.disabled=v||writing;config.disabled=v||writing;bcc.disabled=v||writing;
-    for(const el of [courseFilter,folder,state,search])el.disabled=writing;
+    for(const el of [courseFilter,folder,state,authorFilter,includeOwn,search])el.disabled=v||writing;
     updateSelection();
   };
   const say=(msg,error=false)=>{status.style.color=error?COLOR.red:'#555';status.textContent=msg;};
@@ -694,6 +874,7 @@ function showMailCenter(){
   const filtered=()=>rows.filter(m=>{
     if(courseFilter.value!=='all'&&m.courseId!==courseFilter.value)return false;
     if(folder.value!=='all'&&m.direction!==folder.value)return false;
+    if(!mailEvidenceAuthorMatch(m,authorFilter.value,includeOwn.checked))return false;
     const st=state.value;
     if(st==='unread'&&(!m.unread||m.direction!=='received'))return false;
     if(st==='read'&&(m.unread||m.direction!=='received'))return false;
@@ -714,7 +895,14 @@ function showMailCenter(){
     selectFiltered.disabled=busy||!data.some(eligible);
     clearSelected.disabled=busy||!selectedRead.size;
     markSelected.disabled=busy||!count;
-    selectionCount.textContent=count+' correo(s) seleccionado(s)';
+    selectionCount.textContent=count+' no leído(s) seleccionado(s) para marcar';
+    const evidenceCount=rows.filter(m=>selectedEvidence.has(rowKey(m))).length;
+    evCount.textContent=evidenceCount+' evidencia(s) seleccionada(s)';
+    evPage.disabled=busy||!visiblePageRows.length;evFiltered.disabled=busy||!data.length;evClear.disabled=busy||!selectedEvidence.size;
+    for(const el of [evScope,evMode,evLimit])el.disabled=busy;
+    const scopeCount=evScope.value==='selected'?evidenceCount:evScope.value==='filtered'?data.length:rows.length;
+    evHtml.disabled=evPdf.disabled=busy||!scopeCount;
+    for(const ck of list.querySelectorAll('[data-mft-evidence-select]')){ck.disabled=busy;ck.checked=selectedEvidence.has(ck.dataset.mftEvidenceSelect);}
     for(const ck of list.querySelectorAll('[data-mft-mail-select]'))ck.disabled=busy;
     for(const btn of list.querySelectorAll('[data-mft-mail-read]'))btn.disabled=busy||btn.dataset.mftMailRead==='done';
   }
@@ -741,6 +929,22 @@ function showMailCenter(){
     for(const ck of list.querySelectorAll('[data-mft-mail-select]'))ck.checked=selectedRead.has(ck.dataset.mftMailSelect);
   }
   markSelected.onclick=()=>markReadBatch(selectedRows(),true);
+  evPage.onclick=()=>{if(loading||writing)return;for(const m of visiblePageRows)selectedEvidence.add(rowKey(m));evScope.value='selected';updateSelection();};
+  evFiltered.onclick=()=>{if(loading||writing)return;for(const m of filtered())selectedEvidence.add(rowKey(m));evScope.value='selected';updateSelection();};
+  evClear.onclick=()=>{if(loading||writing)return;selectedEvidence.clear();updateSelection();};
+  evScope.onchange=updateSelection;
+  function refreshAuthors(){
+    const chosen=authorFilter.value,authors=new Map();
+    for(const m of rows){
+      if(m.senderId&&m.sender)authors.set(m.senderId,m.sender);
+      for(const x of m.recipients)if(x.id&&x.fullname)authors.set(String(x.id),clean(x.fullname));
+    }
+    authorFilter.replaceChildren();
+    for(const [id,name] of [['all','Todos los autores'],...[...authors].sort((a,b)=>a[1].localeCompare(b[1],'es'))]){
+      const opt=document.createElement('option');opt.value=id;opt.textContent=name;authorFilter.appendChild(opt);
+    }
+    if(authors.has(chosen))authorFilter.value=chosen;
+  }
   const getDetail=async m=>{
     const key=rowKey(m);
     if(!detailCache.has(key))detailCache.set(key,await mailCenterDetail(m));
@@ -872,7 +1076,10 @@ function showMailCenter(){
         ck.onchange=()=>{if(loading||writing){ck.checked=selectedRead.has(key);return;}if(ck.checked)selectedRead.add(key);else selectedRead.delete(key);updateSelection();};
         top.appendChild(ck);
       }
-      top.append(name,meta);
+      const evidenceLabel=document.createElement('label');evidenceLabel.style.cssText='white-space:nowrap;color:#145a91;';
+      const ec=document.createElement('input');ec.type='checkbox';ec.dataset.mftEvidenceSelect=key;ec.checked=selectedEvidence.has(key);ec.disabled=loading||writing;ec.setAttribute('aria-label','Seleccionar evidencia: '+m.subject);
+      ec.onchange=()=>{if(loading||writing){ec.checked=selectedEvidence.has(key);return;}if(ec.checked){selectedEvidence.add(key);evScope.value='selected';}else selectedEvidence.delete(key);updateSelection();};
+      evidenceLabel.append(ec,document.createTextNode(' Evidencia'));top.append(evidenceLabel,name,meta);
       const subject=document.createElement('div');subject.textContent=m.subject;subject.style.cssText='font-size:14px;margin:4px 0;font-weight:'+((m.unread&&m.direction==='received')?'bold':'normal')+';';
       const statusLine=document.createElement('div');statusLine.style.cssText='font-size:12px;margin-bottom:5px;color:'+(m.answer==='answered'?COLOR.green:m.answer==='pending'?COLOR.orange:'#555');
       const updateRow=()=>{
@@ -922,7 +1129,7 @@ function showMailCenter(){
           try{
             const result=await mailCenterMailbox(c,direction,mailCenterApi,say,()=>!active());
             if(!active())return;
-            rows.push(...result.rows);
+            rows.push(...result.rows);refreshAuthors();
             if(direction==='received')for(const m of result.rows)if(confirmedReplies.has(rowKey(m)))m.answer='answered';
             if(direction==='sent'&&result.complete)completeSent.add(String(c.id));
             if(!result.complete)errors.push(c.name+' · '+direction+': consulta parcial ('+result.rows.length+'/'+result.expected+').');
@@ -949,8 +1156,60 @@ function showMailCenter(){
     }finally{setBusy(false);if(active())render();}
   }
   refresh.onclick=load;verify.onclick=verifyReplies;
-  for(const el of [courseFilter,folder,state,search])el.addEventListener(el===search?'input':'change',()=>{if(!writing){selectedRead.clear();pageIndex=0;render();}});
+  for(const el of [courseFilter,folder,state,authorFilter,includeOwn,search])el.addEventListener(el===search?'input':'change',()=>{if(!writing){selectedRead.clear();pageIndex=0;render();}});
   prev.onclick=()=>{if(!writing){pageIndex--;render();}};next.onclick=()=>{if(!writing){pageIndex++;render();}};
+  async function exportEvidence(format){
+    if(loading||writing)return;
+    const scope=evScope.value,mode=evMode.value,limit=Number(evLimit.value)*MAIL_EVIDENCE_MIB;
+    const baseRows=(scope==='all'?rows:scope==='selected'?rows.filter(m=>selectedEvidence.has(rowKey(m))):filtered()).slice();
+    if(!baseRows.length)return;
+    if(!window.confirm('¿Exportar evidencias de '+baseRows.length+' correo(s) de la selección inicial? El modo de vínculos puede incorporar respuestas u originales referenciados de las aulas cargadas. El archivo puede contener datos personales; guárdelo en un lugar autorizado. No se marcarán mensajes como leídos.'))return;
+    let printWindow=null;
+    if(format==='pdf'){
+      printWindow=window.open('about:blank','_blank');
+      if(!printWindow){say('Permita la ventana emergente para imprimir o use Descargar HTML.',true);return;}
+      printWindow.opener=null;printWindow.document.title='Preparando evidencias';printWindow.document.body.textContent='Preparando evidencias de correo Moodle…';
+    }
+    setBusy(true);
+    const ctx={limit,bytes:0,images:0,omitted:0,cache:new Map(),seen:new Set(),active:()=>active()&&(!printWindow||!printWindow.closed)};
+    const failures=errors.slice(),links=new Map(),cards=[];
+    const link=(a,b)=>{if(!links.has(a))links.set(a,new Set());links.get(a).add(b);};
+    try{
+      const keys=baseRows.map(rowKey);
+      if(mode==='all'||mode==='linked'){
+        const courseIds=new Set(baseRows.map(m=>m.courseId));
+        const inbox=rows.filter(m=>m.direction==='received'&&courseIds.has(m.courseId)),sent=rows.filter(m=>m.direction==='sent'&&courseIds.has(m.courseId));
+        for(let i=0;i<sent.length;i++){
+          if(!ctx.active())throw Error('Exportación cancelada.');
+          const m=sent[i];say('Localizando respuestas vinculadas '+(i+1)+'/'+sent.length+' · '+m.courseName);
+          try{const d=await getDetail(m);for(const x of mailCenterLinked(m,d,inbox)){link(rowKey(m),rowKey(x));link(rowKey(x),rowKey(m));}}
+          catch(e){failures.push('No se pudieron verificar referencias del mensaje '+m.id+': '+e.message);}
+        }
+      }
+      const targets=mailEvidenceChoose(rows,keys,mode,links);
+      if(!targets.length)throw Error('No hay correos que coincidan con el alcance y modo de exportación.');
+      for(let i=0;i<targets.length;i++){
+        if(!ctx.active())throw Error('Exportación cancelada.');
+        const m=targets[i];say('Exportando '+(i+1)+'/'+targets.length+' · '+m.courseName+' · '+ctx.images+' imágenes · '+(ctx.bytes/MAIL_EVIDENCE_MIB).toFixed(1)+' MiB');
+        try{const d=await getDetail(m);cards.push(await mailEvidenceCard(m,d,ctx));}
+        catch(e){failures.push(m.courseName+' · ID '+m.id+' · '+m.subject+': '+e.message);}
+      }
+      if(!ctx.active())throw Error('Exportación cancelada.');
+      if(!cards.length)throw Error('No se pudo recuperar el contenido de ningún correo.');
+      const summary=new Date().toLocaleString('es-CO')+' · '+cards.length+'/'+targets.length+' correos · '+ctx.images+' imágenes incrustadas · '+ctx.omitted+' imágenes no recuperadas · '+(ctx.bytes/MAIL_EVIDENCE_MIB).toFixed(1)+' MiB de imágenes originales. Alcance: '+evScope.selectedOptions[0].textContent+' · '+evMode.selectedOptions[0].textContent+'.';
+      const parts=mailEvidenceDocument(cards,summary,failures);
+      if(format==='html')mailEvidenceDownload(parts);
+      else{
+        printWindow.document.open();printWindow.document.write(parts.join(''));printWindow.document.close();
+        await Promise.race([Promise.all([...printWindow.document.images].map(img=>img.decode?img.decode().catch(()=>{}):Promise.resolve())),sleep(15000)]);
+        if(!printWindow.closed){printWindow.focus();printWindow.print();}
+      }
+      say(summary+(failures.length?' Advertencias: '+failures.length+'. Consulte el documento.':''),!!(failures.length||ctx.omitted));
+    }catch(e){
+      if(printWindow&&!printWindow.closed)printWindow.close();say('Exportación no completada: '+e.message,true);
+    }finally{ctx.cache.clear();setBusy(false);if(active())render();}
+  }
+  evHtml.onclick=()=>exportEvidence('html');evPdf.onclick=()=>exportEvidence('pdf');
   exportBtn.onclick=()=>{
     const safe=v=>/^[\s]*[=+\-@]/.test(String(v??''))?"'"+v:v;
     downloadCsv('MFT-correo-'+new Date().toISOString().slice(0,10)+'.csv',['Aula','ID aula','ID mensaje','Dirección','Remitente','Asunto','Fecha','Lectura','Respuesta','Adjuntos','Enlace'],filtered().map(m=>[m.courseName,m.courseId,m.id,m.direction,m.sender,m.subject,m.date,m.unread?'No leído':'Leído',answerText(m),m.attachments,mailCenterNativeUrl(m)].map(safe)));
