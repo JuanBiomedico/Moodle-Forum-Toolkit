@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Teams UNAD - Exportador de conversaciones
 // @namespace    https://github.com/JuanBiomedico/Moodle-Forum-Toolkit
-// @version      0.5.1
-// @description  Cola experimental de extraccion de chats seleccionados, con validacion de identidad y guardado local.
+// @version      0.5.2
+// @description  Exportacion consolidada de lote en JSON, CSV, HTML y PDF, con diagnostico de cobertura.
 // @match        https://teams.microsoft.com/*
 // @match        https://teams.cloud.microsoft/*
 // @grant        GM_getValue
@@ -131,7 +131,7 @@ function restoreSaved(){
 }
 function diagnostic(){
  const info=identity(),p=inspectPanes(),groups=[...p.groups].map(([e,n])=>({tag:e.tagName,tid:e.getAttribute('data-tid')||'',role:e.getAttribute('role')||'',messages:n,top:Math.round(e.scrollTop),height:e.clientHeight,scrollHeight:e.scrollHeight,overflow:getComputedStyle(e).overflowY}));
- const d={version:'0.5.1',rendered:p.messages.length,unresolved:p.unresolved,groups,headerDetected:!!info.title,routeIdDetected:!!info.route,navIdDetected:!!info.navId,navSelected:!!info.navNode,ambiguous:info.ambiguous,selected:!!selection,strong:!!selection?.strong,anchorCount:selection?.anchors.size||0};
+ const d={version:'0.5.2',rendered:p.messages.length,unresolved:p.unresolved,groups,headerDetected:!!info.title,routeIdDetected:!!info.route,navIdDetected:!!info.navId,navSelected:!!info.navNode,ambiguous:info.ambiguous,selected:!!selection,strong:!!selection?.strong,anchorCount:selection?.anchors.size||0};
  console.info('[Teams UNAD] Diagnostico estructural',d);
  say('Diagnostico: '+d.rendered+' mensajes · '+groups.length+' panel(es) · '+p.unresolved+' sin panel · encabezado '+(d.headerDetected?'si':'no')+' · ID '+(d.routeIdDetected||d.navIdDetected?'si':'no')+' · F12 > Consola');
 }
@@ -203,7 +203,7 @@ function pdfHex(value){
  }
  return '<'+out+'>';
 }
-function makeLocalPDF(messages,label,state,total){
+function makeLocalPDF(messages,label,state,total,sections=null){
  const W=595.28,H=841.89,M=42,R=42,B=52,MAX=W-M-R-8;
  const enc=new TextEncoder(),ascii=v=>enc.encode(v),objects=[null],pages=[];
  const reserve=()=>{objects.push(null);return objects.length-1;};
@@ -234,7 +234,7 @@ function makeLocalPDF(messages,label,state,total){
   }
   return lines;
  }
- let commands=[],images=[],y=0;
+ let commands=[],images=[],y=0,pageLabel=label;
  const fmt=n=>Number(n.toFixed(2)).toString();
  function draw(t,x,baseline,size,strong=false,color='0.15 0.15 0.15'){
   if(!t)return;
@@ -259,7 +259,7 @@ function makeLocalPDF(messages,label,state,total){
  function startPage(){
   commands=[];images=[];y=46;
   draw('Registro reconstruido de Teams - UNAD',M,y,13,true,'0.30 0.25 0.48');y+=19;
-  for(const l of wrap(label,10,true)){draw(l,M,y,10,true);y+=14;}
+  for(const l of wrap(pageLabel,10,true)){draw(l,M,y,10,true);y+=14;}
   commands.push('0.8 0.8 0.8 RG 0.6 w '+M+' '+fmt(H-y)+' m '+fmt(W-R)+' '+fmt(H-y)+' l S');y+=19;
  }
  function finishPage(){
@@ -278,7 +278,8 @@ function makeLocalPDF(messages,label,state,total){
  startPage();
  paragraph('Mensajes: '+messages.length+' de '+total+'. Estado: '+state,9,false,'0.4 0.4 0.4');
  paragraph('Las fechas derivadas de identificadores son estimadas. Horas según el registro almacenado. El HTML/JSON conserva el texto original.',9,false,'0.4 0.4 0.4');y+=10;
- for(const [i,m] of messages.entries()){
+ function drawMessages(records){
+ for(const [i,m] of records.entries()){
   const date=m.time|| (m.estimatedTime?m.estimatedTime+' (estimada)':'Sin fecha');
   const meta=(i+1)+'. '+(m.author||'Remitente no identificado')+' · '+date;
   // Mantener al menos encabezado y primera línea juntos. Los mensajes largos pueden paginarse.
@@ -289,6 +290,16 @@ function makeLocalPDF(messages,label,state,total){
   paragraph(String(m.id||''),8,false,'0.4 0.4 0.4');
   y+=10;
  }
+ }
+ if(sections){
+  for(const [i,c] of sections.entries()){
+   finishPage();pageLabel=(i+1)+'. '+c.name;startPage();
+   paragraph('Estado: '+c.status+' · '+c.messages.length+' mensajes exportados de '+c.storedCount+' almacenados.',10,true);
+   if(c.detail)paragraph(c.detail,9,false,'0.4 0.4 0.4');
+   if(!c.messages.length)paragraph('No hay mensajes disponibles para este capítulo en el rango seleccionado.',10);
+   drawMessages(c.messages);
+  }
+ }else drawMessages(messages);
  finishPage();
  put(tree,'<< /Type /Pages /Count '+pages.length+' /Kids ['+pages.map(p=>p+' 0 R').join(' ')+'] >>');
  put(catalog,'<< /Type /Catalog /Pages '+tree+' 0 R >>');
@@ -619,7 +630,12 @@ async function runBatch(){
  const targets=[...mapChosen].map(k=>mapEntries.get(k)).filter(Boolean);
  if(!targets.length){batchSay('Seleccione conversaciones en el mapa.');return;}
  if(!window.confirm('Extraer '+targets.length+' chats seleccionados, uno por uno. Teams cambiará de conversación. Los nombres provisionales se verifican contra el encabezado; los ambiguos se omiten. No navegue durante el proceso. ¿Continuar?'))return;
- persistMap();batchResults=[];GM_setValue(BATCH_STORE,[]);
+ persistMap();
+ const prior=GM_getValue(BATCH_STORE,[]);
+ if(prior.length&&!window.confirm('Ya hay resultados de un lote anterior. Se conservará una copia de su índice. ¿Iniciar un lote nuevo?'))return;
+ if(prior.length)GM_setValue(BATCH_STORE+':previous:'+Date.now(),{results:prior,targets:GM_getValue(BATCH_STORE+':targets',null)});
+ GM_setValue(BATCH_STORE+':targets',targets.map(d=>({name:d.label,threadId:d.thread||null})));
+ batchResults=[];GM_setValue(BATCH_STORE,[]);
  batchRunning=true;batchPaused=false;batchStop=false;stop=false;
  updateMapUI();
  const originalDirection=directionInput.value;
@@ -663,17 +679,71 @@ async function runBatch(){
   updateMapUI();batchSay('Cola detenida/finalizada: '+batchResults.length+' de '+targets.length+' procesados. Registros guardados localmente.');
  }
 }
-function exportBatch(){
- const results=batchResults.length?batchResults:GM_getValue(BATCH_STORE,[]);
- if(!results.length){batchSay('No hay resultados de una extracción masiva.');return;}
- const a=from.value,b=to.value;
+// Reutiliza el índice v0.5.1; no selecciona chats ni modifica el historial.
+function buildBatchReport(results,targets,readArchive,a,b,targetSource){
+ const range={from:a,to:b};
  const chats=results.map(r=>{
-  const saved=r.archive?(GM_getValue(r.archive,{})||{}):{};
-  const messages=Object.values(saved).filter(m=>{const d=(m.time||m.estimatedTime||'').slice(0,10);return (!a&&!b)||(d&&(!a||d>=a)&&(!b||d<=b));}).sort((x,y)=>(x.time||x.estimatedTime||'').localeCompare(y.time||y.estimatedTime||''));
-  const {archive,...meta}=r;return {...meta,exportedCount:messages.length,messages};
+  const saved=r.archive?readArchive(r.archive):null;
+  const records=Object.values(saved||{}).filter(m=>m&&typeof m==='object');
+  const messages=records.filter(m=>{const d=(m.time||m.estimatedTime||'').slice(0,10);return (!a&&!b)||(d&&(!a||d>=a)&&(!b||d<=b));}).sort((x,y)=>(x.time||x.estimatedTime||'').localeCompare(y.time||y.estimatedTime||''));
+  const {archive,...meta}=r;
+  return {...meta,storedCount:records.length,exportedCount:messages.length,messages,storageWarning:!!archive&&!saved?'Archivo local no encontrado':''};
  });
- download('Teams_UNAD_Lote_'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify({version:'0.5.1',range:{from:a,to:b},chats},null,2),'application/json;charset=utf-8');
- batchSay(chats.length+' chats incluidos en el JSON del lote (con estados y mensajes guardados).');
+ const match=(r,t)=>t.threadId?r.threadId===t.threadId:equalLabel(r.name,t.name);
+ const pending=targets.filter(t=>!results.some(r=>match(r,t)));
+ const stats={targetCount:targets.length,processed:results.length,withMessages:chats.filter(c=>c.storedCount>0).length,withoutMessages:chats.filter(c=>!c.storedCount).length,omitted:chats.filter(c=>c.status==='omitido').length,partial:chats.filter(c=>c.status==='parcial'||c.status==='detenido').length,pending:pending.length,storedMessages:chats.reduce((n,c)=>n+c.storedCount,0),exportedMessages:chats.reduce((n,c)=>n+c.exportedCount,0)};
+ return {version:'0.5.2',createdAt:new Date().toISOString(),range,targetSource,stats,pending,chats};
+}
+function readBatchReport(){
+ const results=GM_getValue(BATCH_STORE,[])||[];
+ const exact=GM_getValue(BATCH_STORE+':targets',null);
+ const map=GM_getValue(MAP_STORE,null);
+ const selected=new Set(map?.selected||[]);
+ const inferred=(map?.entries||[]).filter(d=>selected.has(localMapKey(d))).map(d=>({name:d.label,threadId:d.thread||null}));
+ const targets=Array.isArray(exact)?exact:inferred;
+ return buildBatchReport(results,targets,k=>GM_getValue(k,null),from.value,to.value,Array.isArray(exact)?'Selección al iniciar el lote':'Selección guardada v0.5.1 (referencia aproximada; puede haber cambiado)');
+}
+function batchReportText(report){
+ const x=report.stats;
+ return x.processed+' chats registrados · '+x.withMessages+' con mensajes · '+x.omitted+' omitidos · '+x.partial+' parciales/detenidos · '+x.pending+' sin registro respecto a selección · '+x.storedMessages+' mensajes guardados · '+x.exportedMessages+' en rango';
+}
+function batchHTML(report){
+ const sections=report.chats.map((c,i)=>{
+  const cards=c.messages.map(m=>'<article><div class="meta">'+esc(m.author||'Remitente no identificado')+' · '+esc(m.time||(m.estimatedTime?m.estimatedTime+' (estimada)':'Sin fecha'))+'</div><div class="msg">'+esc(m.text)+'</div><small>'+esc(m.id)+'</small></article>').join('');
+  return '<section class="chat" id="chat-'+i+'"><h2>'+ (i+1)+'. '+esc(c.name)+'</h2><p class="note">'+esc(c.status)+' · '+c.exportedCount+' de '+c.storedCount+' mensajes almacenados. '+esc(c.detail||'')+' '+esc(c.storageWarning)+'</p>'+(cards||'<p>Sin mensajes en el rango seleccionado.</p>')+'</section>';
+ }).join('');
+ const index=report.chats.map((c,i)=>'<tr><td><a href="#chat-'+i+'">'+esc(c.name)+'</a></td><td>'+esc(c.status)+'</td><td>'+c.storedCount+'</td><td>'+c.exportedCount+'</td></tr>').join('');
+ const missing=report.pending.map(c=>'<li>'+esc(c.name)+'</li>').join('');
+ return '<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Teams UNAD - Lote consolidado</title><style>body{font:14px Arial;max-width:900px;margin:30px auto;color:#252525}article{break-inside:avoid;border:1px solid #ddd;border-radius:10px;padding:13px;margin:12px 0}.meta{font-weight:bold;color:#51448a}.msg{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45;margin:9px 0}small,.note{color:#555;font-size:11px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #ddd;padding:6px;text-align:left}h2{color:#51448a}.chat{break-before:page;border-top:1px solid #ddd;padding-top:8px}@page{size:A4;margin:16mm}@media print{body{margin:0}thead{display:table-header-group}}</style></head><body><h1>Registro reconstruido de Teams – UNAD</h1><p>'+esc(batchReportText(report))+'</p><p class="note">'+esc(report.targetSource)+'. Rango: '+esc(report.range.from||'sin inicio')+' a '+esc(report.range.to||'sin fin')+'. No es exportación oficial; integridad no confirmada. Fechas por ID estimadas. Los chats sin mensajes y omitidos se indican expresamente.</p><h2>Índice de conversaciones registradas</h2><table><thead><tr><th>Chat</th><th>Estado</th><th>Guardados</th><th>Exportados</th></tr></thead><tbody>'+index+'</tbody></table><h2>Conversaciones sin registro respecto a selección</h2>'+(missing?'<ul>'+missing+'</ul>':'<p>Ninguna identificada con la selección disponible.</p>')+sections+'</body></html>';
+}
+function showBatchReport(){
+ const report=readBatchReport();
+ batchSay(batchReportText(report)+' · '+report.targetSource);
+}
+function exportBatch(kind='json'){
+ const report=readBatchReport();
+ if(!report.chats.length){const msg='No hay resultados registrados de un lote. No reinicie sin revisar el almacenamiento.';batchSay(msg);say(msg);return;}
+ const base='Teams_UNAD_Lote_'+new Date().toISOString().slice(0,10);
+ if(kind==='json')download(base+'.json',JSON.stringify(report,null,2),'application/json;charset=utf-8');
+ if(kind==='html')download(base+'.html',batchHTML(report),'text/html;charset=utf-8');
+ if(kind==='csv'){
+  const q=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
+  const rows=['chat,status,id,author,time,estimatedTime,text'];
+  for(const c of report.chats){
+   if(!c.messages.length)rows.push([c.name,c.status,'','','','',''].map(q).join(','));
+   else for(const m of c.messages)rows.push([c.name,c.status,m.id,m.author,m.time,m.estimatedTime,m.text].map(q).join(','));
+  }
+  for(const p of report.pending)rows.push([p.name,'sin registro respecto a selección','','','','',''].map(q).join(','));
+  download(base+'.csv',rows.join('\r\n'),'text/csv;charset=utf-8');
+ }
+ if(kind==='pdf'){
+  const summary=batchReportText(report)+'. '+report.targetSource+'. Rango: '+(report.range.from||'sin inicio')+' a '+(report.range.to||'sin fin')+'.';
+  const sections=report.chats.map(c=>({...c,detail:[c.detail,c.storageWarning].filter(Boolean).join(' · ')}));
+  if(report.pending.length)sections.push({name:'Conversaciones sin registro respecto a selección',status:'Pendientes o no identificadas',storedCount:0,messages:[],detail:report.pending.map(c=>c.name).join('\n')});
+  // No duplicar en memoria los mensajes; los capítulos aportan sus propios registros.
+  download(base+'.pdf',makeLocalPDF({length:report.stats.exportedMessages},'Lote consolidado',summary,report.stats.storedMessages,sections),'application/pdf');
+ }
+ batchSay(kind.toUpperCase()+' del lote generado: '+batchReportText(report));say(kind.toUpperCase()+' del lote: '+batchReportText(report));
 }
 
 function mapVisible(){
@@ -768,7 +838,11 @@ function buildMapPanel(parent){
  const begin=press(batchBox,'Iniciar extracción masiva',runBatch);begin.style.background='#51448a';begin.style.color='white';
  press(batchBox,'Pausar / Reanudar lote',()=>{if(batchRunning){batchPaused=!batchPaused;batchSay(batchPaused?'Lote pausado':'Lote reanudado');}});
  press(batchBox,'Detener lote',()=>{if(batchRunning){batchStop=true;stop=true;paused=false;batchPaused=false;batchSay('Deteniendo lote…');}});
- press(batchBox,'Exportar lote JSON',exportBatch);
+ press(batchBox,'Ver resumen del lote',showBatchReport);
+ press(batchBox,'Exportar lote JSON',()=>exportBatch('json'));
+ press(batchBox,'Exportar lote HTML',()=>exportBatch('html'));
+ press(batchBox,'Exportar lote PDF',()=>exportBatch('pdf'));
+ press(batchBox,'Exportar lote CSV',()=>exportBatch('csv'));
  mapPanel.append(batchBox);
  batchStatus=document.createElement('p');batchStatus.style.cssText='font-size:11px;font-weight:bold;overflow-wrap:anywhere';batchStatus.textContent='Seleccione chats y pulse Iniciar extracción masiva.';mapPanel.append(batchStatus);
  press(actions,'Cerrar mapa',()=>{if(batchRunning){batchSay('Detenga el lote antes de cerrar el mapa.');return;}mapCancel=true;persistMap();mapPanel.style.display='none';});
@@ -779,7 +853,7 @@ function init(){
  if(document.getElementById('unad-teams-exporter-panel'))return;
  root=document.createElement('section');root.id='unad-teams-exporter-panel';root.style.cssText='position:fixed;bottom:0;right:12px;z-index:2147483646;width:345px;max-width:calc(100vw - 24px);max-height:95vh;overflow:auto;border:1px solid #aaa;border-radius:10px 10px 0 0;background:#f6f5fc;color:#222;box-shadow:0 0 18px #0003;font:12px Arial';
  const shadow=root.attachShadow({mode:'closed'});
- const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.5.1';
+ const bar=document.createElement('div');bar.style.cssText='display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;font-weight:bold';bar.textContent='Teams UNAD · Exportador v0.5.2';
  const togg=document.createElement('span');bar.append(togg);shadow.append(bar);
  content=document.createElement('div');content.style.cssText='padding:0 12px 12px';shadow.append(content);
  status=document.createElement('p');status.style.cssText='font-size:11px';content.append(status);
@@ -799,14 +873,18 @@ function init(){
  press(buttons,'Capturar visibles',()=>{if(active||batchRunning){say('Detenga el recorrido antes de la captura manual');return;}const n=capture();say('Captura visible: '+n+' nuevos · '+count()+' guardados');});
  press(buttons,'Recuperar guardado',()=>{if(batchRunning)return;restoreSaved();});
  buildMapPanel(content);
+ const quick=document.createElement('div');quick.style.cssText='display:flex;flex-wrap:wrap;gap:5px;margin-top:8px;border-top:1px solid #ccc;padding-top:8px';
+ press(quick,'Ver lote guardado',()=>{mapPanel.style.display='block';showBatchReport();say(batchReportText(readBatchReport()));});
+ press(quick,'HTML lote',()=>exportBatch('html'));press(quick,'PDF lote',()=>exportBatch('pdf'));press(quick,'JSON lote',()=>exportBatch('json'));
+ content.insertBefore(quick,mapPanel);
  const dates=document.createElement('div');dates.style.cssText='display:flex;gap:5px;margin:10px 0';content.append(dates);
  for(const [label,start] of [['Desde',true],['Hasta',false]]){const l=document.createElement('label');l.textContent=label+' ';const d=document.createElement('input');d.type='date';d.style.cssText='width:118px;font-size:11px';l.append(d);dates.append(l);if(start)from=d;else to=d;}
  const exports=document.createElement('div');exports.style.cssText='display:flex;flex-wrap:wrap;gap:5px';content.append(exports);
- press(exports,'JSON',()=>exportAs('json'));press(exports,'CSV',()=>exportAs('csv'));press(exports,'HTML',()=>exportAs('html'));press(exports,'PDF',()=>exportAs('pdf'));
+ press(exports,'JSON',()=>exportAs('json'));press(exports,'CSV',()=>exportAs('csv'));press(exports,'HTML individual',()=>exportAs('html'));press(exports,'PDF individual',()=>exportAs('pdf'));
  const fileInput=document.createElement('input');fileInput.type='file';fileInput.accept='.json,application/json';fileInput.style.display='none';fileInput.onchange=()=>{if(fileInput.files[0])importJSON(fileInput.files[0]);fileInput.value='';};content.append(fileInput);
  press(exports,'Importar JSON',()=>fileInput.click());
  press(exports,'Diagnostico',diagnostic);
- const tip=document.createElement('p');tip.style.cssText='font-size:10px;color:#555';tip.textContent='El recorrido empieza donde estas y termina en un extremo estable. No cambies de chat durante la captura. Exportar solo usa registros guardados. HTML y PDF se descargan por separado.';content.append(tip);
+ const tip=document.createElement('p');tip.style.cssText='font-size:10px;color:#555';tip.textContent='HTML/PDF individual exporta solo el chat seleccionado. HTML/PDF lote usa el índice guardado de todas las conversaciones procesadas. No requiere repetir el recorrido.';content.append(tip);
  let collapsed=GM_getValue('teams-unad-v042-collapsed',true);
  function render(){content.style.display=collapsed?'none':'block';togg.textContent=collapsed?'＋':'－';}
  bar.onclick=()=>{collapsed=!collapsed;GM_setValue('teams-unad-v042-collapsed',collapsed);render();};render();document.body.append(root);say('Inactivo. Abra un chat y pulse Seleccionar chat abierto.');updateMetrics();
