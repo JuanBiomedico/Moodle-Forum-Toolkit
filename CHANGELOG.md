@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.18.23 — Filtro independiente de recibidos y enviados (2026-12-14, desarrollo)
+
+- El listado de autores filtra los correos recibidos. Por defecto se incluyen todos los correos enviados del ámbito de aulas, incluso si todos sus destinatarios están excluidos.
+- Control independiente de enviados: todos, al menos un destinatario seleccionado o exclusivamente destinatarios seleccionados. Se mantiene el modo de solo recibidos, solo enviados y pares con respuesta vinculada.
+- El contador y la confirmación distinguen recibidos y enviados candidatos. Los mensajes fuera del alcance elegido son exclusiones deliberadas, no errores de exportación.
+- Los enlaces entre mensajes no incorporan recibidos de autores excluidos. Los propios enviados conservan sus destinatarios y texto original, incluyendo citas.
+- Se conservan las tres pestañas, HTML/PDF y límites de imágenes de 1.18.22. No cambia la lectura ni el envío.
+- Validación sintáctica y 18 comprobaciones de selección, exclusión y vínculos. Pendiente nueva prueba real en Moodle.
+
 ## 1.18.22 — Organización del módulo de correo y selección por personas (2026-12-14, desarrollo)
 
 - Conserva los controles y listado de la vista estable de gestión de correo (1.18.18) en una pestaña independiente.
