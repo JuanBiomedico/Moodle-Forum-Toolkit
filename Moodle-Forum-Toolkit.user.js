@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle Forum Toolkit - Gestor y Consolidador de Foros
 // @namespace    moodle-forum-toolkit
-// @version      1.18.22
+// @version      1.18.23
 // @description  Herramientas docentes para foros, correo interno y apoyo a la calificación en Moodle, siempre bajo acción explícita del tutor.
 // @author       Juan Pablo Moreno Ortiz
 // @license      MIT
@@ -49,7 +49,7 @@
 
 if (window.frameElement?.dataset?.mftUploader === '1') return;
 
-const VERSION = '1.18.22';
+const VERSION = '1.18.23';
 const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 const AUTHOR = 'Juan Pablo Moreno Ortiz';
 const DONATION_KEY = '@moreno3666';
@@ -684,19 +684,25 @@ function mailEvidencePeople(rows,ownId=''){
   }
   return [...people.values()].sort((a,b)=>a.name.localeCompare(b.name,'es',{sensitivity:'base'})||a.id.localeCompare(b.id));
 }
-function mailEvidencePeopleRows(rows,selected,ownId='',allowMixed=false){
-  const included=[],mixed=[];
+function mailEvidencePeopleRows(rows,selected,ownId='',sentPolicy='all'){
+  if(!['all','any','strict'].includes(sentPolicy))throw Error('Política de enviados no válida.');
+  const included=[],mixed=[],excludedSent=[],excludedReceived=[];
   for(const m of rows){
     if(m.direction==='received'){
       if(selected.has(m.senderId)&&m.senderId!==ownId)included.push(m);
+      else excludedReceived.push(m);
     }else if(m.direction==='sent'){
+      if(sentPolicy==='all'){included.push(m);continue;}
       const recipients=[...new Set(m.recipients.map(x=>String(x.id||'')).filter(id=>!ownId||id!==ownId))];
-      if(!recipients.some(id=>selected.has(id)))continue;
-      if(!allowMixed&&recipients.some(id=>!selected.has(id)))mixed.push(m);
+      if(!recipients.some(id=>selected.has(id))){excludedSent.push(m);continue;}
+      if(sentPolicy==='strict'&&recipients.some(id=>!selected.has(id))){mixed.push(m);excludedSent.push(m);}
       else included.push(m);
     }
   }
-  return {included,mixed};
+  return {included,mixed,excludedSent,excludedReceived};
+}
+function mailEvidenceCandidateRows(result,mode){
+  return result.included.filter(m=>mode==='sent'?m.direction==='sent':mode==='received'?m.direction==='received':true);
 }
 
 function mailEvidenceChoose(rows,keys,mode,links){
@@ -893,7 +899,7 @@ function showMailCenter(){
   selectionCount.style.cssText='font-size:12px;color:#555;';
   selectionBar.append(selectPage,selectFiltered,clearSelected,markSelected,selectionCount);
   const evInfo=document.createElement('p');evInfo.style.cssText='font-size:13px;color:#555;margin:4px 0 10px;';
-  evInfo.textContent='Seleccione personas, no mensajes. Incluye sus correos recibidos y sus propios enviados a ellas según el modo. No se presupone el rol de estudiante o docente. Las exclusiones se conservan al buscar o cambiar de aula.';
+  evInfo.textContent='Seleccione los autores de los correos recibidos. De forma predeterminada se conservan todos sus enviados del ámbito, incluso los dirigidos a personas excluidas. Puede restringir los enviados por separado. La selección se conserva al buscar o cambiar de aula.';
   const evFilters=document.createElement('div');evFilters.style.cssText='display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px;';
   const evCourse=makeSelect([['all','Todas las aulas']]);
   const evSearch=document.createElement('input');evSearch.placeholder='Buscar nombre o ID Moodle…';evSearch.style.cssText='flex:1;min-width:180px;padding:7px;';
@@ -907,11 +913,12 @@ function showMailCenter(){
   const evOptions=document.createElement('div');evOptions.style.cssText='display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-top:10px;';
   const evMode=makeSelect([['all','Recibidos y enviados + vínculos'],['sent','Solo enviados'],['received','Solo recibidos'],['linked','Recibidos con respuesta vinculada']]);
   const evLimit=makeSelect([['8','8 MiB / imagen'],['32','32 MiB / imagen'],['64','64 MiB / imagen']]);evLimit.value='32';
-  const evMixed=document.createElement('input');evMixed.type='checkbox';
-  const evMixedLabel=document.createElement('label');evMixedLabel.append(evMixed,document.createTextNode(' Incluir enviados con destinatarios excluidos'));
-  evMixedLabel.title='Desactivado por defecto: omite mensajes enviados a grupos mixtos para respetar las exclusiones.';
+  const evSentPolicy=makeSelect([['all','Enviados: todos (sin filtro por autor)'],['any','Enviados: al menos un destinatario seleccionado'],['strict','Enviados: solo destinatarios seleccionados']]);
+  const evSentLabel=document.createElement('label');evSentLabel.style.cssText='display:flex;align-items:center;gap:5px;flex-wrap:wrap;';
+  evSentLabel.append(document.createTextNode('Alcance de enviados:'),evSentPolicy);
+  evSentLabel.title='La selección de autores siempre filtra recibidos. Esta opción controla exclusivamente los propios enviados.';
   const evHtml=button('Descargar HTML',COLOR.blue),evPdf=button('Imprimir / PDF',COLOR.purple);
-  evOptions.append(evMode,evLimit,evMixedLabel,evHtml,evPdf);
+  evOptions.append(evMode,evSentLabel,evLimit,evHtml,evPdf);
   const evFoot=document.createElement('div');evFoot.style.cssText='font-size:12px;color:#555;margin:7px 0 0;';
   evFoot.textContent='Imágenes originales hasta el límite elegido y 256 MiB en conjunto. La exportación no modifica la lectura.';
   const status=document.createElement('div');status.style.cssText='font-size:12px;line-height:1.4;margin-bottom:8px;white-space:pre-line;';
@@ -1003,11 +1010,13 @@ function showMailCenter(){
   const visiblePeople=people=>people.filter(p=>(!evSelectedOnly.checked||selectedPeople.has(p.id))&&norm(p.name+' '+p.id).includes(norm(evSearch.value)));
   function updatePeopleControls(){
     const people=scopedPeople(),visible=visiblePeople(people),scopeSelected=people.filter(p=>selectedPeople.has(p.id)),busy=loading||writing;
-    const selected=new Set(scopeSelected.map(p=>p.id)),result=mailEvidencePeopleRows(evidenceRows(),selected,selfId(),evMixed.checked);
-    const eligibleCount=result.included.filter(m=>evMode.value==='sent'?m.direction==='sent':evMode.value==='received'?m.direction==='received':true).length;
-    evCount.textContent=scopeSelected.length+'/'+people.length+' persona(s) seleccionada(s) · '+visible.length+' visible(s) · '+eligibleCount+' correo(s) candidato(s)'+(result.mixed.length?' · '+result.mixed.length+' enviado(s) mixto(s) omitido(s)':'');
+    const selected=new Set(scopeSelected.map(p=>p.id)),result=mailEvidencePeopleRows(evidenceRows(),selected,selfId(),evSentPolicy.value);
+    const candidates=mailEvidenceCandidateRows(result,evMode.value),received=candidates.filter(m=>m.direction==='received').length,sent=candidates.length-received;
+    const eligibleCount=evMode.value==='linked'&&(!received||!sent)?0:candidates.length;
+    evCount.textContent=scopeSelected.length+'/'+people.length+' autor(es) seleccionado(s) · '+visible.length+' visible(s) · '+received+' recibido(s) + '+sent+' enviado(s) candidato(s)'+(evMode.value==='linked'?' (antes de verificar vínculos)':'')+(evMode.value!=='sent'?' · '+result.excludedReceived.length+' recibido(s) excluido(s)':'')+(evMode.value!=='received'&&result.excludedSent.length?' · '+result.excludedSent.length+' enviado(s) fuera del alcance':'');
     evAll.disabled=busy||!people.some(p=>!selectedPeople.has(p.id));evFiltered.disabled=busy||!visible.some(p=>!selectedPeople.has(p.id));evClear.disabled=busy||!scopeSelected.length;
-    for(const el of [evCourse,evSearch,evSelectedOnly,evMode,evLimit,evMixed])el.disabled=busy;
+    for(const el of [evCourse,evSearch,evSelectedOnly,evMode,evLimit])el.disabled=busy;
+    evSentPolicy.disabled=busy||evMode.value==='received';
     evHtml.disabled=evPdf.disabled=busy||!eligibleCount;
     for(const ck of evList.querySelectorAll('[data-mft-person]')){ck.checked=selectedPeople.has(ck.dataset.mftPerson);ck.disabled=busy;}
   }
@@ -1028,7 +1037,7 @@ function showMailCenter(){
   evAll.onclick=()=>{if(loading||writing)return;for(const p of scopedPeople())selectedPeople.add(p.id);renderPeople();};
   evFiltered.onclick=()=>{if(loading||writing)return;for(const p of visiblePeople(scopedPeople()))selectedPeople.add(p.id);renderPeople();};
   evClear.onclick=()=>{if(loading||writing)return;for(const p of scopedPeople())selectedPeople.delete(p.id);renderPeople();};
-  evCourse.onchange=renderPeople;evSearch.oninput=renderPeople;evSelectedOnly.onchange=renderPeople;evMode.onchange=updatePeopleControls;evMixed.onchange=updatePeopleControls;
+  evCourse.onchange=renderPeople;evSearch.oninput=renderPeople;evSelectedOnly.onchange=renderPeople;evMode.onchange=updatePeopleControls;evSentPolicy.onchange=updatePeopleControls;
   function refreshEvidenceCourses(){
     const old=evCourse.value;evCourse.replaceChildren();
     for(const [id,name] of [['all','Todas las aulas'],...courses.map(c=>[String(c.id),c.name])]){
@@ -1250,9 +1259,11 @@ function showMailCenter(){
     if(loading||writing)return;
     const mode=evMode.value,limit=Number(evLimit.value)*MAIL_EVIDENCE_MIB;
     const selected=new Set(scopedPeople().filter(p=>selectedPeople.has(p.id)).map(p=>p.id));
-    const result=mailEvidencePeopleRows(evidenceRows(),selected,selfId(),evMixed.checked),baseRows=result.included;
-    if(!baseRows.length)return;
-    if(!window.confirm('¿Exportar evidencias de '+selected.size+' persona(s), a partir de '+baseRows.length+' correo(s) candidato(s)? '+(result.mixed.length?result.mixed.length+' enviado(s) con destinatarios excluidos se omitirán. ':'')+(evMixed.checked?'Se permiten enviados con destinatarios excluidos. ':'')+'El archivo puede contener datos personales; guárdelo en un lugar autorizado. No se marcarán mensajes como leídos.'))return;
+    const result=mailEvidencePeopleRows(evidenceRows(),selected,selfId(),evSentPolicy.value),baseRows=mailEvidenceCandidateRows(result,mode);
+    const received=baseRows.filter(m=>m.direction==='received').length,sent=baseRows.length-received;
+    if(!baseRows.length||mode==='linked'&&(!received||!sent))return;
+    const policy=evSentPolicy.selectedOptions[0].textContent;
+    if(!window.confirm('¿Exportar evidencias de correo? '+received+' recibido(s) de autores seleccionados y '+sent+' enviado(s) candidato(s). '+(mode==='linked'?'Solo se conservarán los pares vinculados que se verifiquen. ':'')+(mode!=='received'?policy+'. ':'')+'El archivo puede contener datos personales, incluso nombres de destinatarios excluidos o texto citado; guárdelo en un lugar autorizado. No se marcarán mensajes como leídos.'))return;
     let printWindow=null;
     if(format==='pdf'){
       printWindow=window.open('about:blank','_blank');
@@ -1262,7 +1273,6 @@ function showMailCenter(){
     setBusy(true);
     const ctx={limit,bytes:0,images:0,omitted:0,cache:new Map(),seen:new Set(),active:()=>active()&&(!printWindow||!printWindow.closed)};
     const failures=errors.slice(),links=new Map(),cards=[];
-    if(result.mixed.length)failures.push(result.mixed.length+' mensaje(s) enviado(s) a destinatarios mixtos omitidos por exclusión.');
     const link=(a,b)=>{if(!links.has(a))links.set(a,new Set());links.get(a).add(b);};
     try{
       const keys=baseRows.map(rowKey);
@@ -1287,7 +1297,8 @@ function showMailCenter(){
       }
       if(!ctx.active())throw Error('Exportación cancelada.');
       if(!cards.length)throw Error('No se pudo recuperar el contenido de ningún correo.');
-      const summary=new Date().toLocaleString('es-CO')+' · '+cards.length+'/'+targets.length+' correos · '+ctx.images+' imágenes incrustadas · '+ctx.omitted+' imágenes no recuperadas · '+(ctx.bytes/MAIL_EVIDENCE_MIB).toFixed(1)+' MiB de imágenes originales. Alcance: '+selected.size+' persona(s) · '+evCourse.selectedOptions[0].textContent+' · '+evMode.selectedOptions[0].textContent+'.';
+      const targetReceived=targets.filter(m=>m.direction==='received').length,targetSent=targets.length-targetReceived;
+      const summary=new Date().toLocaleString('es-CO')+' · '+cards.length+'/'+targets.length+' correos (objetivo: '+targetReceived+' recibidos y '+targetSent+' enviados) · '+ctx.images+' imágenes incrustadas · '+ctx.omitted+' imágenes no recuperadas · '+(ctx.bytes/MAIL_EVIDENCE_MIB).toFixed(1)+' MiB de imágenes originales. Alcance: '+selected.size+' autor(es) seleccionado(s) · '+evCourse.selectedOptions[0].textContent+' · '+evMode.selectedOptions[0].textContent+(mode!=='received'?' · '+policy:'')+(mode!=='sent'?' · '+result.excludedReceived.length+' recibidos excluidos por autor':'')+(mode!=='received'&&result.excludedSent.length?' · '+result.excludedSent.length+' enviados fuera del alcance elegido':'')+'.';
       const parts=mailEvidenceDocument(cards,summary,failures);
       if(format==='html')mailEvidenceDownload(parts);
       else{
