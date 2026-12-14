@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle Forum Toolkit - Gestor y Consolidador de Foros
 // @namespace    moodle-forum-toolkit
-// @version      1.18.19
+// @version      1.18.20
 // @description  Herramientas docentes para foros, correo interno y apoyo a la calificación en Moodle, siempre bajo acción explícita del tutor.
 // @author       Juan Pablo Moreno Ortiz
 // @license      MIT
@@ -49,7 +49,7 @@
 
 if (window.frameElement?.dataset?.mftUploader === '1') return;
 
-const VERSION = '1.18.19';
+const VERSION = '1.18.20';
 const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 const AUTHOR = 'Juan Pablo Moreno Ortiz';
 const DONATION_KEY = '@moreno3666';
@@ -786,6 +786,51 @@ async function mailEvidenceContent(target,html,includeImages,resources,warnings)
   }
   for(const n of template.content.childNodes)await walk(n,target);
 }
+// Serialize only the already sanitized evidence view. No preview controls,
+// scripts, remote assets or credentials are needed to display the saved file.
+function mailEvidenceStandaloneHtml(doc){
+  const root=doc.documentElement.cloneNode(true);
+  for(const node of root.querySelectorAll('[data-mft-evidence-toolbar],script,iframe,object,embed,base,link,meta[http-equiv]'))node.remove();
+  root.setAttribute('lang','es');
+  for(const img of root.querySelectorAll('img')){
+    const src=img.getAttribute('src')||'';
+    if(!/^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=\s]+$/i.test(src)){
+      const placeholder=doc.createElement('span');placeholder.className='missing-image';
+      placeholder.textContent='['+(img.getAttribute('alt')||'Imagen')+' · imagen no incluida]';
+      img.replaceWith(placeholder);
+    }else{
+      img.removeAttribute('srcset');
+    }
+  }
+  // Defense in depth: the saved document can render without any network
+  // requests. Source links remain clickable when the user chooses to follow them.
+  const head=root.querySelector('head');
+  if(!head)throw new Error('La evidencia no contiene un encabezado HTML válido.');
+  const csp=doc.createElement('meta');
+  csp.setAttribute('http-equiv','Content-Security-Policy');
+  csp.setAttribute('content',"default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'");
+  head.prepend(csp);
+  const referrer=doc.createElement('meta');referrer.setAttribute('name','referrer');referrer.setAttribute('content','no-referrer');head.appendChild(referrer);
+  return '<!DOCTYPE html>\n'+root.outerHTML;
+}
+function mailEvidenceHtmlFilename(opts,date=new Date()){
+  const day=[date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-');
+  const from=/^\d{4}-\d{2}-\d{2}$/.test(opts.from||'')?opts.from:'inicio';
+  const to=/^\d{4}-\d{2}-\d{2}$/.test(opts.to||'')?opts.to:'fin';
+  return 'Evidencias-correo-Moodle-'+(opts.from||opts.to?from+'_'+to+'-':'')+day+'.html';
+}
+function mailEvidenceDownloadHtml(win,opts){
+  const html=mailEvidenceStandaloneHtml(win.document);
+  const blob=new Blob([html],{type:'text/html;charset=utf-8'});
+  const url=win.URL.createObjectURL(blob),a=win.document.createElement('a');
+  try{
+    a.href=url;a.download=mailEvidenceHtmlFilename(opts);a.style.display='none';
+    win.document.body.appendChild(a);a.click();
+  }finally{
+    a.remove();setTimeout(()=>win.URL.revokeObjectURL(url),60000);
+  }
+}
+
 async function mailEvidencePreview(win,result,opts,scanErrors){
   if(win.closed)throw new Error('Se cerró la pestaña de vista previa.');
   const doc=win.document;doc.title='Evidencias de correo Moodle';
@@ -795,8 +840,14 @@ async function mailEvidencePreview(win,result,opts,scanErrors){
   style.textContent='@page{size:letter;margin:14mm 13mm} *{box-sizing:border-box} body{font:12px/1.48 Arial,sans-serif;color:#222;background:#eef1f4;margin:0} main{max-width:850px;margin:16px auto;background:white;padding:22px} h1{font-size:21px;color:#004b70;margin:0} h2{font-size:16px;color:#236788;margin:0 0 8px} .mast{border-bottom:3px solid #e9a52c;padding:0 0 12px;margin-bottom:14px} .meta{font-size:11px;color:#555;overflow-wrap:anywhere} .group{margin:20px 0} .mail{border:1px solid #d6dce0;border-radius:5px;margin:10px 0;background:white;overflow-wrap:anywhere} .mail-head{background:#f2f5f7;padding:11px;border-bottom:1px solid #d6dce0;break-inside:avoid;break-after:avoid} .mail-body{padding:12px;white-space:normal;overflow-wrap:anywhere} .mail-body p{margin:0 0 8px} .mail-body img{max-width:100%;max-height:200mm;height:auto;object-fit:contain} .mail-body table{max-width:100%;border-collapse:collapse;table-layout:fixed;width:100%} .mail-body td,.mail-body th{border:1px solid #d6dce0;padding:4px;overflow-wrap:anywhere} .mail-body pre{white-space:pre-wrap} .mail-body a,a{color:#236788;text-decoration:underline} .attach{border-top:1px solid #ddd;padding:8px 12px;font-size:11px} .warning,.missing-image{color:#845400} .toolbar{position:sticky;top:0;background:#fff;padding:10px;text-align:center;border-bottom:1px solid #ccc} button{padding:8px 14px;cursor:pointer} .newpage{break-before:page;page-break-before:always} @media print{body{background:white} main{margin:0;padding:0;max-width:none}.toolbar{display:none} .mail-head{print-color-adjust:exact;-webkit-print-color-adjust:exact} .mast,.group-title{break-after:avoid} }';
   doc.head.appendChild(style);
   const el=(tag,text,cls)=>{const n=doc.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;};
-  const toolbar=el('div',undefined,'toolbar'),print=el('button','Imprimir / Guardar como PDF'),progress=el('span',' Preparando contenido…');
-  print.disabled=true;print.onclick=()=>win.print();toolbar.append(print,progress);doc.body.appendChild(toolbar);
+  const toolbar=el('div',undefined,'toolbar'),download=el('button','Descargar HTML autocontenido'),print=el('button','Imprimir / Guardar como PDF'),progress=el('span',' Preparando contenido…');
+  toolbar.setAttribute('data-mft-evidence-toolbar','1');
+  download.disabled=true;print.disabled=true;
+  download.onclick=()=>{
+    try{mailEvidenceDownloadHtml(win,opts);progress.textContent=' Descarga HTML solicitada. Abra el archivo guardado para capturar la evidencia sin controles.';}
+    catch(e){progress.textContent=' No fue posible descargar el HTML: '+e.message;}
+  };
+  print.onclick=()=>win.print();toolbar.append(download,print,progress);doc.body.appendChild(toolbar);
   const main=el('main'),mast=el('header',undefined,'mast');mast.append(el('h1','Campus Virtual · Correo Moodle'),el('div','Evidencias de comunicación académica','meta'),el('div','Exportado el '+new Date().toLocaleString('es-CO')+' · '+result.seeds+' mensaje(s) base · '+result.total+' incluido(s) · '+result.groups.length+' bloque(s)','meta'),el('div','Periodo de mensajes base: '+(opts.from||'Sin límite inicial')+' — '+(opts.to||'Sin límite final')+'. El contexto vinculado puede estar fuera del periodo.','meta'),el('div','Documento reconstruido mediante Moodle Forum Toolkit a partir del correo autenticado; no es una captura ni una certificación emitida por Moodle.','meta'));main.appendChild(mast);
   const warning=el('div',undefined,'warning');main.appendChild(warning);doc.body.appendChild(main);
   const resources=new Map(),warnings=new Set();
@@ -819,7 +870,7 @@ async function mailEvidencePreview(win,result,opts,scanErrors){
       else if(opts.format){await mailEvidenceContent(body,d.content,opts.images,resources,warnings);if(!body.childNodes.length)body.textContent='(Sin contenido visible)';}
       else body.textContent=mailCenterText(d.content)||'(Sin texto visible)',body.style.whiteSpace='pre-wrap';
       if(opts.attachments&&Array.isArray(d.attachments)&&d.attachments.length){
-        const attachments=el('div','Adjuntos (referencia; no se incorporan al PDF): ','attach');
+        const attachments=el('div','Adjuntos (referencia; no se incorporan al documento): ','attach');
         for(const file of d.attachments){
           const p=el('div',undefined),url=mailEvidenceSafeUrl(file.fileurl||'',location.href);
           if(url&&url.origin===location.origin&&file.fileurl){const a=el('a',clean(file.filename)||'Archivo');a.href=url.href;a.target='_blank';a.rel='noopener noreferrer';p.appendChild(a);}
@@ -834,15 +885,15 @@ async function mailEvidencePreview(win,result,opts,scanErrors){
   if(result.unavailable)issues.push(result.unavailable+' mensaje(s) sin contenido recuperado.');
   if(issues.length)warning.textContent='Advertencias: '+issues.join(' | ');
   if(!result.total)main.appendChild(el('p','No se encontraron mensajes con los criterios elegidos. No se generó evidencia de contenido.','warning'));
-  progress.textContent=result.total?' Revise el documento y elija Guardar como PDF en la impresión.':' No hay mensajes para exportar.';
-  print.disabled=!result.total;
+  progress.textContent=result.total?' Revise la evidencia y descargue el HTML o guárdelo como PDF.':' No hay mensajes para exportar.';
+  download.disabled=!result.total;print.disabled=!result.total;
 }
 function showMailEvidenceOptions(all,filtered,selected,getDetail,scanErrors,onBusy,onStatus){
   const existing=document.getElementById('mft-mail-evidence-options');if(existing)return;
   const ov=document.createElement('div');ov.id='mft-mail-evidence-options';ov.style.cssText='position:fixed;inset:0;z-index:310000;background:#0008;display:flex;align-items:center;justify-content:center;padding:14px;font:13px Arial,sans-serif;';
   const box=document.createElement('div');box.style.cssText='background:white;color:#222;border-radius:8px;width:min(720px,96vw);max-height:92vh;overflow:auto;padding:16px;box-sizing:border-box;';
   const make=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n;};
-  const h=make('h2','Exportar evidencias PDF');h.style.marginTop='0';box.appendChild(h);
+  const h=make('h2','Exportar evidencias HTML / PDF');h.style.marginTop='0';box.appendChild(h);
   function select(label,entries){const l=make('label',label+' '),s=make('select');for(const [v,t] of entries){const o=make('option',t);o.value=v;s.appendChild(o);}l.style.cssText='display:block;margin:8px 0;';l.appendChild(s);box.appendChild(l);return s;}
   const scope=select('Alcance:',[['filtered','Todos los correos filtrados ('+filtered.length+')'],['selected','Solo seleccionados ('+selected.length+')'],['all','Todos los correos cargados ('+all.length+')']]);
   scope.value=selected.length?'selected':'filtered';
@@ -869,7 +920,7 @@ function showMailEvidenceOptions(all,filtered,selected,getDetail,scanErrors,onBu
   const format=check('Conservar formato HTML seguro y enlaces',true),images=check('Incluir imágenes incrustadas de Moodle cuando sean accesibles',true),attachments=check('Incluir nombres y enlaces de adjuntos',true),newPage=check('Iniciar cada bloque de evidencia en página nueva',false);
   const warning=make('p','Se abrirá una vista previa local. No se envían correos ni se modifica la lectura. Los datos no se suben a servicios externos.');warning.style.cssText='font-size:12px;color:#555;';
   if(scanErrors.length)warning.textContent+=' Atención: la consulta de bandejas presenta errores; el resultado puede ser parcial.';
-  const actions=make('div'),generate=button('Generar vista previa PDF',COLOR.green),close=button('Cancelar',COLOR.gray);actions.style.cssText='display:flex;gap:8px;margin-top:12px;';actions.append(generate,close);box.append(warning,actions);ov.appendChild(box);document.body.appendChild(ov);
+  const actions=make('div'),generate=button('Generar vista previa',COLOR.green),close=button('Cancelar',COLOR.gray);actions.style.cssText='display:flex;gap:8px;margin-top:12px;';actions.append(generate,close);box.append(warning,actions);ov.appendChild(box);document.body.appendChild(ov);
   close.onclick=()=>ov.remove();
   generate.onclick=async()=>{
     const base=scope.value==='selected'?selected:scope.value==='all'?all:filtered;
@@ -896,7 +947,7 @@ function showMailCenter(){
   const box=document.createElement('div');box.style.cssText='width:min(1280px,97vw);height:94vh;background:#fff;color:#222;border-radius:9px;display:flex;flex-direction:column;overflow:hidden;padding:14px;box-sizing:border-box;';
   const head=document.createElement('div');head.style.cssText='display:flex;align-items:center;gap:8px;flex-wrap:wrap;';
   const title=document.createElement('h2');title.textContent='Centralizador de correo Moodle';title.style.cssText='margin:0 auto 0 0;font-size:20px;';
-  const refresh=button('Actualizar aulas',COLOR.blue),verify=button('Verificar respuestas',COLOR.purple),exportBtn=button('Exportar vista CSV',COLOR.gray),pdfBtn=button('Exportar evidencias PDF',COLOR.purple),config=button('Configurar aulas',COLOR.gray),bcc=button('Correo masivo BCC',COLOR.gray),close=button('Cerrar',COLOR.gray);
+  const refresh=button('Actualizar aulas',COLOR.blue),verify=button('Verificar respuestas',COLOR.purple),exportBtn=button('Exportar vista CSV',COLOR.gray),pdfBtn=button('Exportar evidencias HTML / PDF',COLOR.purple),config=button('Configurar aulas',COLOR.gray),bcc=button('Correo masivo BCC',COLOR.gray),close=button('Cerrar',COLOR.gray);
   const native=linkButton('Correo nativo',internalMailInboxUrl(),COLOR.gray);
   head.append(title,refresh,verify,exportBtn,pdfBtn,config,bcc,native,close);
   const note=document.createElement('div');note.style.cssText='margin:8px 0;color:#555;font-size:12px;';
