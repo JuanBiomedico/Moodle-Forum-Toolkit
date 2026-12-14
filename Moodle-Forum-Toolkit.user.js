@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Moodle Forum Toolkit - Gestor y Consolidador de Foros
 // @namespace    moodle-forum-toolkit
-// @version      1.18.21
+// @version      1.18.22
 // @description  Herramientas docentes para foros, correo interno y apoyo a la calificación en Moodle, siempre bajo acción explícita del tutor.
 // @author       Juan Pablo Moreno Ortiz
 // @license      MIT
@@ -49,7 +49,7 @@
 
 if (window.frameElement?.dataset?.mftUploader === '1') return;
 
-const VERSION = '1.18.21';
+const VERSION = '1.18.22';
 const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 const AUTHOR = 'Juan Pablo Moreno Ortiz';
 const DONATION_KEY = '@moreno3666';
@@ -670,6 +670,35 @@ function mailEvidenceAuthorMatch(m,author,includeOwn){
   if(author==='all'||m.senderId===author)return true;
   return includeOwn&&m.direction==='sent'&&m.recipients.some(x=>String(x.id)===author);
 }
+
+function mailEvidencePeople(rows,ownId=''){
+  const people=new Map();
+  function add(id,name,m){
+    id=String(id||'');if(!/^\d+$/.test(id)||id===ownId)return;
+    if(!people.has(id))people.set(id,{id,name:clean(name)||'Usuario '+id,received:0,sent:0,courses:new Set()});
+    const p=people.get(id);if(name)p.name=clean(name);p[m.direction]++;p.courses.add(m.courseName);
+  }
+  for(const m of rows){
+    if(m.direction==='received')add(m.senderId,m.sender,m);
+    else if(m.direction==='sent')for(const x of new Map(m.recipients.map(x=>[String(x.id||''),x])).values())add(x.id,x.fullname,m);
+  }
+  return [...people.values()].sort((a,b)=>a.name.localeCompare(b.name,'es',{sensitivity:'base'})||a.id.localeCompare(b.id));
+}
+function mailEvidencePeopleRows(rows,selected,ownId='',allowMixed=false){
+  const included=[],mixed=[];
+  for(const m of rows){
+    if(m.direction==='received'){
+      if(selected.has(m.senderId)&&m.senderId!==ownId)included.push(m);
+    }else if(m.direction==='sent'){
+      const recipients=[...new Set(m.recipients.map(x=>String(x.id||'')).filter(id=>!ownId||id!==ownId))];
+      if(!recipients.some(id=>selected.has(id)))continue;
+      if(!allowMixed&&recipients.some(id=>!selected.has(id)))mixed.push(m);
+      else included.push(m);
+    }
+  }
+  return {included,mixed};
+}
+
 function mailEvidenceChoose(rows,keys,mode,links){
   const map=new Map(rows.map(m=>[m.courseId+':'+m.direction+':'+m.id,m]));
   const chosen=new Set();
@@ -810,7 +839,7 @@ async function mailEvidenceCard(m,d,ctx){
     }
   }
   const refLabel=x=>'ID '+esc(x.id)+' · '+esc(x.sender?.fullname||'')+' · '+esc(x.subject||'')+' · '+esc(x.fulltime||x.shorttime||'');
-  const refs=(d.references||[]).filter(x=>/^\d+$/.test(String(x.id))).map(x=>{
+  const refs=(d.references||[]).filter(x=>/^\d+$/.test(String(x.id))&&(!ctx.restrictRefs||ctx.targetIndex.has(m.courseId+':'+String(x.id)))).map(x=>{
     const target=ctx.targetIndex.get(m.courseId+':'+String(x.id));
     const label=refLabel(x);
     return '<li>'+(target?'<a href="#m-'+esc(target.courseId)+'-'+esc(target.direction)+'-'+esc(target.id)+'">'+label+'</a>':label)+'</li>';
@@ -837,11 +866,20 @@ function showMailCenter(){
   const box=document.createElement('div');box.style.cssText='width:min(1280px,97vw);height:94vh;background:#fff;color:#222;border-radius:9px;display:flex;flex-direction:column;overflow:hidden;padding:14px;box-sizing:border-box;';
   const head=document.createElement('div');head.style.cssText='display:flex;align-items:center;gap:8px;flex-wrap:wrap;';
   const title=document.createElement('h2');title.textContent='Centralizador de correo Moodle';title.style.cssText='margin:0 auto 0 0;font-size:20px;';
-  const refresh=button('Actualizar aulas',COLOR.blue),verify=button('Verificar respuestas',COLOR.purple),exportBtn=button('Exportar vista CSV',COLOR.gray),config=button('Configurar aulas',COLOR.gray),bcc=button('Correo masivo BCC',COLOR.gray),close=button('Cerrar',COLOR.gray);
+  const refresh=button('Actualizar aulas',COLOR.blue),verify=button('Verificar respuestas',COLOR.purple),exportBtn=button('Exportar vista CSV',COLOR.gray),config=button('Configurar aulas',COLOR.gray),close=button('Cerrar',COLOR.gray);
   const native=linkButton('Correo nativo',internalMailInboxUrl(),COLOR.gray);
-  head.append(title,refresh,verify,exportBtn,config,bcc,native,close);
+  head.append(title,close);
+  const tabs=document.createElement('div');tabs.setAttribute('role','tablist');tabs.style.cssText='display:flex;gap:8px;border-bottom:1px solid #ddd;margin:10px 0;padding-bottom:8px;flex-wrap:wrap;';
+  const mailTab=button('Gestión de correos',COLOR.blue),evidenceTab=button('Exportar evidencias',COLOR.gray),bccTab=button('Correo BCC',COLOR.gray);
+  const managementPane=document.createElement('div'),evidencePane=document.createElement('div'),bccPane=document.createElement('div');
+  for(const pane of [managementPane,evidencePane,bccPane]){pane.style.cssText='flex:1;min-height:0;flex-direction:column;overflow:hidden;';pane.setAttribute('role','tabpanel');}
+  bccPane.style.overflow='auto';
+  const tabItems=[[mailTab,managementPane],[evidenceTab,evidencePane],[bccTab,bccPane]];
+  tabItems.forEach(([btn,pane],i)=>{btn.id='mft-mail-tab-'+i;pane.id='mft-mail-pane-'+i;btn.setAttribute('role','tab');btn.setAttribute('aria-controls',pane.id);pane.setAttribute('aria-labelledby',btn.id);tabs.appendChild(btn);});
+  const mailTools=document.createElement('div');mailTools.style.cssText='display:flex;gap:8px;flex-wrap:wrap;align-items:center;';
+  mailTools.append(refresh,verify,exportBtn,config,native);
   const note=document.createElement('div');note.style.cssText='margin:8px 0;color:#555;font-size:12px;';
-  note.textContent='Se consultan las aulas activas sin modificar la lectura. La selección Evidencia es independiente de Marcar como leído y se conserva al cambiar filtros y páginas. Las imágenes originales se recuperan hasta el límite elegido (256 MiB en conjunto); las no recuperadas se indican en el documento.';
+  note.textContent='Se consultan las aulas activas sin modificar la lectura. Marque correos como leídos desde la lista, individualmente o por selección. El estado de respuesta se verifica por separado.';
   const counts=document.createElement('div');counts.style.cssText='padding:9px;background:#eef3f8;border:1px solid #d9e0e8;border-radius:5px;margin-bottom:8px;';
   const filters=document.createElement('div');filters.style.cssText='display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;';
   const makeSelect=(entries)=>{const s=document.createElement('select');s.style.cssText='max-width:350px;padding:7px;border:1px solid #aaa;border-radius:4px;';for(const [v,l] of entries){const o=document.createElement('option');o.value=v;o.textContent=l;s.appendChild(o);}return s;};
@@ -849,34 +887,62 @@ function showMailCenter(){
   const folder=makeSelect([['received','Recibidos'],['sent','Enviados'],['all','Recibidos y enviados']]);
   const state=makeSelect([['all','Todos los estados'],['unread','No leídos'],['read','Leídos'],['answered','Con respuesta vinculada'],['pending','Sin respuesta localizada'],['unknown','Sin verificar'],['overdue','Sin respuesta · más de 48 h'],['attachments','Con adjuntos']]);
   const search=document.createElement('input');search.placeholder='Buscar remitente, asunto, destinatario…';search.style.cssText='flex:1;min-width:180px;padding:7px;';
-  const authorFilter=makeSelect([['all','Todos los autores']]);
-  const includeOwn=document.createElement('input');includeOwn.type='checkbox';includeOwn.checked=true;
-  const ownLabel=document.createElement('label');ownLabel.append(includeOwn,document.createTextNode(' Incluir mis enviados al autor (según bandeja)'));
-  filters.append(courseFilter,folder,state,authorFilter,ownLabel,search);
+  filters.append(courseFilter,folder,state,search);
   const selectionBar=document.createElement('div');selectionBar.style.cssText='display:flex;gap:7px;align-items:center;flex-wrap:wrap;padding:7px 0;margin-bottom:5px;border-bottom:1px solid #ddd;';
   const selectPage=button('Seleccionar no leídos de esta página',COLOR.gray),selectFiltered=button('Seleccionar no leídos filtrados',COLOR.gray),clearSelected=button('Limpiar selección'),markSelected=button('Marcar seleccionados como leídos',COLOR.green),selectionCount=document.createElement('span');
   selectionCount.style.cssText='font-size:12px;color:#555;';
   selectionBar.append(selectPage,selectFiltered,clearSelected,markSelected,selectionCount);
+  const evInfo=document.createElement('p');evInfo.style.cssText='font-size:13px;color:#555;margin:4px 0 10px;';
+  evInfo.textContent='Seleccione personas, no mensajes. Incluye sus correos recibidos y sus propios enviados a ellas según el modo. No se presupone el rol de estudiante o docente. Las exclusiones se conservan al buscar o cambiar de aula.';
+  const evFilters=document.createElement('div');evFilters.style.cssText='display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px;';
+  const evCourse=makeSelect([['all','Todas las aulas']]);
+  const evSearch=document.createElement('input');evSearch.placeholder='Buscar nombre o ID Moodle…';evSearch.style.cssText='flex:1;min-width:180px;padding:7px;';
+  const evSelectedOnly=document.createElement('input');evSelectedOnly.type='checkbox';
+  const evSelectedLabel=document.createElement('label');evSelectedLabel.append(evSelectedOnly,document.createTextNode(' Solo seleccionados'));
+  evFilters.append(evCourse,evSearch,evSelectedLabel);
   const evidenceBar=document.createElement('div');evidenceBar.style.cssText='display:flex;gap:7px;align-items:center;flex-wrap:wrap;padding:7px 0;margin-bottom:5px;border-bottom:1px solid #ddd;';
-  const evPage=button('Seleccionar página',COLOR.gray),evFiltered=button('Seleccionar filtrados',COLOR.gray),evClear=button('Limpiar evidencias',COLOR.gray),evCount=document.createElement('span');
-  const evScope=makeSelect([['filtered','Vista filtrada'],['selected','Seleccionados'],['all','Todos los correos cargados']]);
+  const evAll=button('Seleccionar todos del ámbito',COLOR.blue),evFiltered=button('Seleccionar visibles',COLOR.gray),evClear=button('Quitar todos del ámbito',COLOR.gray),evCount=document.createElement('span');
+  evidenceBar.append(evAll,evFiltered,evClear,evCount);
+  const evList=document.createElement('div');evList.style.cssText='flex:1;min-height:100px;overflow:auto;border:1px solid #ddd;border-radius:5px;padding:4px 8px;';
+  const evOptions=document.createElement('div');evOptions.style.cssText='display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-top:10px;';
   const evMode=makeSelect([['all','Recibidos y enviados + vínculos'],['sent','Solo enviados'],['received','Solo recibidos'],['linked','Recibidos con respuesta vinculada']]);
   const evLimit=makeSelect([['8','8 MiB / imagen'],['32','32 MiB / imagen'],['64','64 MiB / imagen']]);evLimit.value='32';
+  const evMixed=document.createElement('input');evMixed.type='checkbox';
+  const evMixedLabel=document.createElement('label');evMixedLabel.append(evMixed,document.createTextNode(' Incluir enviados con destinatarios excluidos'));
+  evMixedLabel.title='Desactivado por defecto: omite mensajes enviados a grupos mixtos para respetar las exclusiones.';
   const evHtml=button('Descargar HTML',COLOR.blue),evPdf=button('Imprimir / PDF',COLOR.purple);
-  const evHeading=document.createElement('strong');evHeading.textContent='Exportar evidencias HTML / PDF';
-  evidenceBar.append(evHeading,evPage,evFiltered,evClear,evCount,evScope,evMode,evLimit,evHtml,evPdf);
+  evOptions.append(evMode,evLimit,evMixedLabel,evHtml,evPdf);
+  const evFoot=document.createElement('div');evFoot.style.cssText='font-size:12px;color:#555;margin:7px 0 0;';
+  evFoot.textContent='Imágenes originales hasta el límite elegido y 256 MiB en conjunto. La exportación no modifica la lectura.';
   const status=document.createElement('div');status.style.cssText='font-size:12px;line-height:1.4;margin-bottom:8px;white-space:pre-line;';
   const list=document.createElement('div');list.style.cssText='flex:1;overflow:auto;border-top:1px solid #ddd;';
   const footer=document.createElement('div');footer.style.cssText='display:flex;gap:8px;align-items:center;padding-top:8px;';
   const prev=button('Anterior'),next=button('Siguiente'),pageLabel=document.createElement('span');footer.append(prev,pageLabel,next);
-  box.append(head,note,counts,filters,selectionBar,evidenceBar,status,list,footer);ov.appendChild(box);document.body.appendChild(ov);
+  managementPane.append(mailTools,note,counts,filters,selectionBar,list,footer);
+  evidencePane.append(evInfo,evFilters,evidenceBar,evList,evOptions,evFoot);
+  box.append(head,tabs,status,managementPane,evidencePane,bccPane);ov.appendChild(box);document.body.appendChild(ov);
   let rows=[],courses=[],pageIndex=0,visiblePageRows=[],loading=false,writing=false,disposed=false;
   const errors=[],completeSent=new Set(),detailCache=new Map(),drafts=new Map(),uncertain=new Map(),confirmedReplies=new Map(),expanded=new Set();
   const rowKey=m=>m.courseId+':'+m.direction+':'+m.id;
-  const selectedRead=new Set(),selectedEvidence=new Set();
+  const selectedRead=new Set(),selectedPeople=new Set();
+  let currentTab=0,bccMounted=false;
+  const ownId=(()=>{const scope=currentUserScope();return scope.startsWith('moodle_')?scope.slice(7):'';})();
+  function selfId(){if(ownId)return ownId;const ids=[...new Set(rows.filter(m=>m.direction==='sent').map(m=>m.senderId).filter(id=>/^\d+$/.test(id)))];return ids.length===1?ids[0]:'';}
+  function switchTab(index){
+    if(writing)return;
+    currentTab=index;
+    for(let i=0;i<tabItems.length;i++){
+      const [btn,pane]=tabItems[i];pane.style.display=i===index?'flex':'none';btn.setAttribute('aria-selected',String(i===index));
+      btn.style.background=i===index?COLOR.blue:COLOR.gray;btn.style.color='#fff';
+    }
+    if(index===1)renderPeople();
+    if(index===2&&!bccMounted){bccMounted=true;showMailConfig(bccPane);}
+  }
+  tabItems.forEach(([btn],i)=>btn.onclick=()=>switchTab(i));
   const active=()=>!disposed&&ov.isConnected;
-  const setBusy=v=>{loading=v;refresh.disabled=v||writing;verify.disabled=v||writing;config.disabled=v||writing;bcc.disabled=v||writing;
-    for(const el of [courseFilter,folder,state,authorFilter,includeOwn,search])el.disabled=v||writing;
+  const setBusy=v=>{loading=v;refresh.disabled=v||writing;verify.disabled=v||writing;config.disabled=v||writing;
+    for(const [btn] of tabItems)btn.disabled=writing;
+    for(const el of [courseFilter,folder,state,search])el.disabled=writing;
     updateSelection();
   };
   const say=(msg,error=false)=>{status.style.color=error?COLOR.red:'#555';status.textContent=msg;};
@@ -884,7 +950,6 @@ function showMailCenter(){
   const filtered=()=>rows.filter(m=>{
     if(courseFilter.value!=='all'&&m.courseId!==courseFilter.value)return false;
     if(folder.value!=='all'&&m.direction!==folder.value)return false;
-    if(!mailEvidenceAuthorMatch(m,authorFilter.value,includeOwn.checked))return false;
     const st=state.value;
     if(st==='unread'&&(!m.unread||m.direction!=='received'))return false;
     if(st==='read'&&(m.unread||m.direction!=='received'))return false;
@@ -905,14 +970,8 @@ function showMailCenter(){
     selectFiltered.disabled=busy||!data.some(eligible);
     clearSelected.disabled=busy||!selectedRead.size;
     markSelected.disabled=busy||!count;
-    selectionCount.textContent=count+' no leído(s) seleccionado(s) para marcar';
-    const evidenceCount=rows.filter(m=>selectedEvidence.has(rowKey(m))).length;
-    evCount.textContent=evidenceCount+' evidencia(s) seleccionada(s)';
-    evPage.disabled=busy||!visiblePageRows.length;evFiltered.disabled=busy||!data.length;evClear.disabled=busy||!selectedEvidence.size;
-    for(const el of [evScope,evMode,evLimit])el.disabled=busy;
-    const scopeCount=evScope.value==='selected'?evidenceCount:evScope.value==='filtered'?data.length:rows.length;
-    evHtml.disabled=evPdf.disabled=busy||!scopeCount;
-    for(const ck of list.querySelectorAll('[data-mft-evidence-select]')){ck.disabled=busy;ck.checked=selectedEvidence.has(ck.dataset.mftEvidenceSelect);}
+    selectionCount.textContent=count+' correo(s) seleccionado(s)';
+    updatePeopleControls();
     for(const ck of list.querySelectorAll('[data-mft-mail-select]'))ck.disabled=busy;
     for(const btn of list.querySelectorAll('[data-mft-mail-read]'))btn.disabled=busy||btn.dataset.mftMailRead==='done';
   }
@@ -939,21 +998,43 @@ function showMailCenter(){
     for(const ck of list.querySelectorAll('[data-mft-mail-select]'))ck.checked=selectedRead.has(ck.dataset.mftMailSelect);
   }
   markSelected.onclick=()=>markReadBatch(selectedRows(),true);
-  evPage.onclick=()=>{if(loading||writing)return;for(const m of visiblePageRows)selectedEvidence.add(rowKey(m));evScope.value='selected';updateSelection();};
-  evFiltered.onclick=()=>{if(loading||writing)return;for(const m of filtered())selectedEvidence.add(rowKey(m));evScope.value='selected';updateSelection();};
-  evClear.onclick=()=>{if(loading||writing)return;selectedEvidence.clear();updateSelection();};
-  evScope.onchange=updateSelection;
-  function refreshAuthors(){
-    const chosen=authorFilter.value,authors=new Map();
-    for(const m of rows){
-      if(m.senderId&&m.sender)authors.set(m.senderId,m.sender);
-      for(const x of m.recipients)if(x.id&&x.fullname)authors.set(String(x.id),clean(x.fullname));
+  const evidenceRows=()=>rows.filter(m=>evCourse.value==='all'||m.courseId===evCourse.value);
+  const scopedPeople=()=>mailEvidencePeople(evidenceRows(),selfId());
+  const visiblePeople=people=>people.filter(p=>(!evSelectedOnly.checked||selectedPeople.has(p.id))&&norm(p.name+' '+p.id).includes(norm(evSearch.value)));
+  function updatePeopleControls(){
+    const people=scopedPeople(),visible=visiblePeople(people),scopeSelected=people.filter(p=>selectedPeople.has(p.id)),busy=loading||writing;
+    const selected=new Set(scopeSelected.map(p=>p.id)),result=mailEvidencePeopleRows(evidenceRows(),selected,selfId(),evMixed.checked);
+    const eligibleCount=result.included.filter(m=>evMode.value==='sent'?m.direction==='sent':evMode.value==='received'?m.direction==='received':true).length;
+    evCount.textContent=scopeSelected.length+'/'+people.length+' persona(s) seleccionada(s) · '+visible.length+' visible(s) · '+eligibleCount+' correo(s) candidato(s)'+(result.mixed.length?' · '+result.mixed.length+' enviado(s) mixto(s) omitido(s)':'');
+    evAll.disabled=busy||!people.some(p=>!selectedPeople.has(p.id));evFiltered.disabled=busy||!visible.some(p=>!selectedPeople.has(p.id));evClear.disabled=busy||!scopeSelected.length;
+    for(const el of [evCourse,evSearch,evSelectedOnly,evMode,evLimit,evMixed])el.disabled=busy;
+    evHtml.disabled=evPdf.disabled=busy||!eligibleCount;
+    for(const ck of evList.querySelectorAll('[data-mft-person]')){ck.checked=selectedPeople.has(ck.dataset.mftPerson);ck.disabled=busy;}
+  }
+  function renderPeople(){
+    const people=visiblePeople(scopedPeople()),fragment=document.createDocumentFragment();
+    for(const p of people){
+      const label=document.createElement('label');label.style.cssText='display:flex;align-items:center;gap:9px;flex-wrap:wrap;border-bottom:1px solid #eee;padding:8px 4px;cursor:pointer;';
+      const ck=document.createElement('input');ck.type='checkbox';ck.dataset.mftPerson=p.id;ck.checked=selectedPeople.has(p.id);ck.disabled=loading||writing;
+      const name=document.createElement('strong');name.textContent=p.name;
+      const meta=document.createElement('span');meta.style.cssText='font-size:12px;color:#555;';meta.textContent='ID '+p.id+' · '+p.received+' recibidos · '+p.sent+' enviados · '+p.courses.size+' aula(s)';
+      label.title=[...p.courses].join(' · ');
+      ck.onchange=()=>{if(loading||writing){ck.checked=selectedPeople.has(p.id);return;}if(ck.checked)selectedPeople.add(p.id);else selectedPeople.delete(p.id);if(evSelectedOnly.checked)renderPeople();else updatePeopleControls();};
+      label.append(ck,name,meta);fragment.appendChild(label);
     }
-    authorFilter.replaceChildren();
-    for(const [id,name] of [['all','Todos los autores'],...[...authors].sort((a,b)=>a[1].localeCompare(b[1],'es'))]){
-      const opt=document.createElement('option');opt.value=id;opt.textContent=name;authorFilter.appendChild(opt);
+    if(!people.length){const p=document.createElement('p');p.textContent=loading?'Consultando aulas…':'No hay personas con los filtros actuales.';fragment.appendChild(p);}
+    evList.replaceChildren(fragment);updatePeopleControls();
+  }
+  evAll.onclick=()=>{if(loading||writing)return;for(const p of scopedPeople())selectedPeople.add(p.id);renderPeople();};
+  evFiltered.onclick=()=>{if(loading||writing)return;for(const p of visiblePeople(scopedPeople()))selectedPeople.add(p.id);renderPeople();};
+  evClear.onclick=()=>{if(loading||writing)return;for(const p of scopedPeople())selectedPeople.delete(p.id);renderPeople();};
+  evCourse.onchange=renderPeople;evSearch.oninput=renderPeople;evSelectedOnly.onchange=renderPeople;evMode.onchange=updatePeopleControls;evMixed.onchange=updatePeopleControls;
+  function refreshEvidenceCourses(){
+    const old=evCourse.value;evCourse.replaceChildren();
+    for(const [id,name] of [['all','Todas las aulas'],...courses.map(c=>[String(c.id),c.name])]){
+      const opt=document.createElement('option');opt.value=id;opt.textContent=name;evCourse.appendChild(opt);
     }
-    if(authors.has(chosen))authorFilter.value=chosen;
+    if([...evCourse.options].some(x=>x.value===old))evCourse.value=old;
   }
   const getDetail=async m=>{
     const key=rowKey(m);
@@ -1086,10 +1167,7 @@ function showMailCenter(){
         ck.onchange=()=>{if(loading||writing){ck.checked=selectedRead.has(key);return;}if(ck.checked)selectedRead.add(key);else selectedRead.delete(key);updateSelection();};
         top.appendChild(ck);
       }
-      const evidenceLabel=document.createElement('label');evidenceLabel.style.cssText='white-space:nowrap;color:#145a91;';
-      const ec=document.createElement('input');ec.type='checkbox';ec.dataset.mftEvidenceSelect=key;ec.checked=selectedEvidence.has(key);ec.disabled=loading||writing;ec.setAttribute('aria-label','Seleccionar evidencia: '+m.subject);
-      ec.onchange=()=>{if(loading||writing){ec.checked=selectedEvidence.has(key);return;}if(ec.checked){selectedEvidence.add(key);evScope.value='selected';}else selectedEvidence.delete(key);updateSelection();};
-      evidenceLabel.append(ec,document.createTextNode(' Evidencia'));top.append(evidenceLabel,name,meta);
+      top.append(name,meta);
       const subject=document.createElement('div');subject.textContent=m.subject;subject.style.cssText='font-size:14px;margin:4px 0;font-weight:'+((m.unread&&m.direction==='received')?'bold':'normal')+';';
       const statusLine=document.createElement('div');statusLine.style.cssText='font-size:12px;margin-bottom:5px;color:'+(m.answer==='answered'?COLOR.green:m.answer==='pending'?COLOR.orange:'#555');
       const updateRow=()=>{
@@ -1121,7 +1199,7 @@ function showMailCenter(){
       if(expanded.has(key))fillDetail(m,detailHost,updateRow);
     }
     if(!data.length){const p=document.createElement('p');p.textContent=loading?'Consultando…':'No hay mensajes para los filtros actuales.';list.appendChild(p);}
-    updateSelection();
+    updateSelection();if(currentTab===1)renderPeople();
   }
   async function load(){
     if(loading||writing)return;
@@ -1130,7 +1208,7 @@ function showMailCenter(){
     courses=mailCenterCourses();courseFilter.textContent='';
     const all=document.createElement('option');all.value='all';all.textContent='Todas las aulas';courseFilter.appendChild(all);
     for(const c of courses){const o=document.createElement('option');o.value=c.id;o.textContent=c.name;courseFilter.appendChild(o);}
-    render();
+    refreshEvidenceCourses();render();
     if(!courses.length){say('No hay aulas activas de esta instalación. Use Configurar aulas.',true);setBusy(false);return;}
     try{
       for(const c of courses){
@@ -1139,7 +1217,7 @@ function showMailCenter(){
           try{
             const result=await mailCenterMailbox(c,direction,mailCenterApi,say,()=>!active());
             if(!active())return;
-            rows.push(...result.rows);refreshAuthors();
+            rows.push(...result.rows);
             if(direction==='received')for(const m of result.rows)if(confirmedReplies.has(rowKey(m)))m.answer='answered';
             if(direction==='sent'&&result.complete)completeSent.add(String(c.id));
             if(!result.complete)errors.push(c.name+' · '+direction+': consulta parcial ('+result.rows.length+'/'+result.expected+').');
@@ -1166,14 +1244,15 @@ function showMailCenter(){
     }finally{setBusy(false);if(active())render();}
   }
   refresh.onclick=load;verify.onclick=verifyReplies;
-  for(const el of [courseFilter,folder,state,authorFilter,includeOwn,search])el.addEventListener(el===search?'input':'change',()=>{if(!writing){selectedRead.clear();pageIndex=0;render();}});
+  for(const el of [courseFilter,folder,state,search])el.addEventListener(el===search?'input':'change',()=>{if(!writing){selectedRead.clear();pageIndex=0;render();}});
   prev.onclick=()=>{if(!writing){pageIndex--;render();}};next.onclick=()=>{if(!writing){pageIndex++;render();}};
   async function exportEvidence(format){
     if(loading||writing)return;
-    const scope=evScope.value,mode=evMode.value,limit=Number(evLimit.value)*MAIL_EVIDENCE_MIB;
-    const baseRows=(scope==='all'?rows:scope==='selected'?rows.filter(m=>selectedEvidence.has(rowKey(m))):filtered()).slice();
+    const mode=evMode.value,limit=Number(evLimit.value)*MAIL_EVIDENCE_MIB;
+    const selected=new Set(scopedPeople().filter(p=>selectedPeople.has(p.id)).map(p=>p.id));
+    const result=mailEvidencePeopleRows(evidenceRows(),selected,selfId(),evMixed.checked),baseRows=result.included;
     if(!baseRows.length)return;
-    if(!window.confirm('¿Exportar evidencias de '+baseRows.length+' correo(s) de la selección inicial? El modo de vínculos puede incorporar respuestas u originales referenciados de las aulas cargadas. El archivo puede contener datos personales; guárdelo en un lugar autorizado. No se marcarán mensajes como leídos.'))return;
+    if(!window.confirm('¿Exportar evidencias de '+selected.size+' persona(s), a partir de '+baseRows.length+' correo(s) candidato(s)? '+(result.mixed.length?result.mixed.length+' enviado(s) con destinatarios excluidos se omitirán. ':'')+(evMixed.checked?'Se permiten enviados con destinatarios excluidos. ':'')+'El archivo puede contener datos personales; guárdelo en un lugar autorizado. No se marcarán mensajes como leídos.'))return;
     let printWindow=null;
     if(format==='pdf'){
       printWindow=window.open('about:blank','_blank');
@@ -1183,12 +1262,13 @@ function showMailCenter(){
     setBusy(true);
     const ctx={limit,bytes:0,images:0,omitted:0,cache:new Map(),seen:new Set(),active:()=>active()&&(!printWindow||!printWindow.closed)};
     const failures=errors.slice(),links=new Map(),cards=[];
+    if(result.mixed.length)failures.push(result.mixed.length+' mensaje(s) enviado(s) a destinatarios mixtos omitidos por exclusión.');
     const link=(a,b)=>{if(!links.has(a))links.set(a,new Set());links.get(a).add(b);};
     try{
       const keys=baseRows.map(rowKey);
       if(mode==='all'||mode==='linked'){
         const courseIds=new Set(baseRows.map(m=>m.courseId));
-        const inbox=rows.filter(m=>m.direction==='received'&&courseIds.has(m.courseId)),sent=rows.filter(m=>m.direction==='sent'&&courseIds.has(m.courseId));
+        const inbox=baseRows.filter(m=>m.direction==='received'&&courseIds.has(m.courseId)),sent=baseRows.filter(m=>m.direction==='sent'&&courseIds.has(m.courseId));
         for(let i=0;i<sent.length;i++){
           if(!ctx.active())throw Error('Exportación cancelada.');
           const m=sent[i];say('Localizando respuestas vinculadas '+(i+1)+'/'+sent.length+' · '+m.courseName);
@@ -1196,9 +1276,9 @@ function showMailCenter(){
           catch(e){failures.push('No se pudieron verificar referencias del mensaje '+m.id+': '+e.message);}
         }
       }
-      const targets=mailEvidenceChoose(rows,keys,mode,links);
+      const targets=mailEvidenceChoose(baseRows,keys,mode,links);
       if(!targets.length)throw Error('No hay correos que coincidan con el alcance y modo de exportación.');
-      ctx.targetIndex=new Map(targets.map(m=>[m.courseId+':'+m.id,m]));ctx.targetByKey=new Map(targets.map(m=>[rowKey(m),m]));ctx.links=links;ctx.rowKey=rowKey;
+      ctx.targetIndex=new Map(targets.map(m=>[m.courseId+':'+m.id,m]));ctx.targetByKey=new Map(targets.map(m=>[rowKey(m),m]));ctx.links=links;ctx.rowKey=rowKey;ctx.restrictRefs=true;
       for(let i=0;i<targets.length;i++){
         if(!ctx.active())throw Error('Exportación cancelada.');
         const m=targets[i];say('Exportando '+(i+1)+'/'+targets.length+' · '+m.courseName+' · '+ctx.images+' imágenes · '+(ctx.bytes/MAIL_EVIDENCE_MIB).toFixed(1)+' MiB');
@@ -1207,7 +1287,7 @@ function showMailCenter(){
       }
       if(!ctx.active())throw Error('Exportación cancelada.');
       if(!cards.length)throw Error('No se pudo recuperar el contenido de ningún correo.');
-      const summary=new Date().toLocaleString('es-CO')+' · '+cards.length+'/'+targets.length+' correos · '+ctx.images+' imágenes incrustadas · '+ctx.omitted+' imágenes no recuperadas · '+(ctx.bytes/MAIL_EVIDENCE_MIB).toFixed(1)+' MiB de imágenes originales. Alcance: '+evScope.selectedOptions[0].textContent+' · '+evMode.selectedOptions[0].textContent+'.';
+      const summary=new Date().toLocaleString('es-CO')+' · '+cards.length+'/'+targets.length+' correos · '+ctx.images+' imágenes incrustadas · '+ctx.omitted+' imágenes no recuperadas · '+(ctx.bytes/MAIL_EVIDENCE_MIB).toFixed(1)+' MiB de imágenes originales. Alcance: '+selected.size+' persona(s) · '+evCourse.selectedOptions[0].textContent+' · '+evMode.selectedOptions[0].textContent+'.';
       const parts=mailEvidenceDocument(cards,summary,failures);
       if(format==='html')mailEvidenceDownload(parts);
       else{
@@ -1227,8 +1307,7 @@ function showMailCenter(){
   };
   close.onclick=()=>{if(writing){say('Hay una operación en proceso.');return;}disposed=true;ov.remove();};
   config.onclick=()=>{if(!loading&&!writing){disposed=true;ov.remove();showEnvironmentConfig();}};
-  bcc.onclick=()=>{if(!loading&&!writing){disposed=true;ov.remove();showMailConfig();}};
-  render();load();
+  switchTab(0);render();load();
 }
 
 /* ========================= Dates / 48 h ========================= */
@@ -2754,12 +2833,13 @@ async function detectMailCourseTargets(onStatus=()=>{}){
   return {items,errors:[]};
 }
 
-function showMailConfig(){
-  document.getElementById('mft-mail-config')?.remove();
+function showMailConfig(host=null){
+  const embedded=host instanceof HTMLElement;
+  if(!embedded)document.getElementById('mft-mail-config')?.remove();
   const ov=document.createElement('div');ov.id='mft-mail-config';
   ov.style.cssText='position:fixed;inset:0;z-index:275000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:18px;font-family:Arial,sans-serif;';
   const box=document.createElement('div');box.style.cssText='width:min(940px,96vw);max-height:92vh;overflow:auto;background:white;border-radius:10px;padding:18px;color:#222;';
-  const title=document.createElement('h2');title.textContent='✉ Correo';title.style.marginTop='0';
+  const title=document.createElement('h2');title.textContent='Correo masivo BCC / CCO';title.style.marginTop='0';
   const info=document.createElement('p');info.style.cssText='font-size:13px;color:#555;line-height:1.45;';
   info.textContent='El Toolkit abre el correo interno directamente en el aula seleccionada y crea el borrador mediante la interfaz normal de Moodle. Cuando aparece la ventana de redacción, agrega automáticamente a todos los estudiantes matriculados en CCO/BCC. El envío final permanece manual.';
   const top=document.createElement('div');top.style.cssText='display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px;padding-bottom:12px;border-bottom:1px solid #ddd;';
@@ -2842,7 +2922,9 @@ function showMailConfig(){
   };
 
   const close=button('Cerrar',COLOR.gray);close.onclick=()=>ov.remove();
-  box.append(title,info,top,status,list,close);ov.appendChild(box);document.body.appendChild(ov);render();
+  box.append(title,info,top,status,list);
+  if(embedded){box.style.cssText='padding:10px 4px;color:#222;';host.replaceChildren(box);}else{box.appendChild(close);ov.appendChild(box);document.body.appendChild(ov);}
+  render();
   refreshCourses();
 }
 
@@ -6359,16 +6441,15 @@ try{
     panel.style.cssText='position:fixed;right:12px;bottom:12px;z-index:99999;width:min(390px,calc(100vw - 24px));max-height:85vh;background:white;color:#222;border:1px solid #aaa;border-radius:9px;box-shadow:0 3px 12px #0003;font-family:Arial,sans-serif;box-sizing:border-box;';
     const content=document.createElement('div');content.id='mft-panel-content';
     const intro=document.createElement('div');intro.style.cssText='font-size:12px;color:#555;line-height:1.45;margin:2px 0 8px;';intro.textContent='Configure primero las aulas y luego utilice los módulos de trabajo.';
-    const environment=button('⚙ Configurar entorno',COLOR.green),mail=button('✉ Centralizador de correos',COLOR.blue),mailList=button('📨 Correo a lista (BCC)',COLOR.gray),forums=button('💬 Foros',COLOR.orange),grading=button('📝 Calificaciones',COLOR.purple);
-    for(const btn of [environment,mail,mailList,forums,grading])btn.style.cssText+='width:100%;margin-top:7px;padding:10px;box-sizing:border-box;font-weight:600;';
+    const environment=button('⚙ Configurar entorno',COLOR.green),mail=button('✉ Centralizador de correos',COLOR.blue),forums=button('💬 Foros',COLOR.orange),grading=button('📝 Calificaciones',COLOR.purple);
+    for(const btn of [environment,mail,forums,grading])btn.style.cssText+='width:100%;margin-top:7px;padding:10px;box-sizing:border-box;font-weight:600;';
     environment.onclick=showEnvironmentConfig;
     mail.onclick=showMailCenter;
-    mailList.onclick=showMailConfig;
     forums.onclick=showClassroomConfig;
     grading.onclick=showGradingShortcuts;
     const donation=createDonationBanner();
     const about=document.createElement('details');about.style.cssText='margin-top:8px;font-size:11px;color:#555;';about.innerHTML='<summary style="cursor:pointer">Acerca de</summary><div style="margin-top:5px;line-height:1.4">Desarrollado por <strong>'+AUTHOR+'</strong><br>Código abierto · Licencia MIT<br>Herramienta independiente y no oficial.</div>';
-    content.append(intro,environment,mail,mailList,forums,grading,donation,about);
+    content.append(intro,environment,mail,forums,grading,donation,about);
     attachCollapsiblePanel(panel,content,'mft_main_panel_collapsed_v2');
     document.body.appendChild(panel);
   }
