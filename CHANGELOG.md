@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.18.21 — Reconstrucción de evidencias de correo (2026-12-14, desarrollo)
+
+- Reconstruye los requisitos documentados de 1.18.19 y 1.18.20 sobre la base estable 1.18.18; sus fuentes originales no estaban disponibles.
+- Centralizador de correo: selección individual, por página o filtro, independiente de la selección para marcar como leído; permanece al cambiar página, filtro y actualizar dentro del centralizador.
+- Filtro por autor y opción de incluir mensajes enviados al autor seleccionado, según la bandeja.
+- Exportación por alcance (todos los cargados, filtrados o seleccionados) y modo (recibidos, enviados, ambos con vínculos o recibidos con respuesta vinculada).
+- HTML local autocontenido con estructura del mensaje saneada, metadatos, adjuntos enlazados, referencias, enlaces entre mensajes y advertencias de recuperación parcial; impresión/PDF mediante el navegador.
+- Imágenes PNG, JPEG, GIF y WebP en Base64 sin recomprimir; límite configurable de 8, 32 (predeterminado) o 64 MiB por imagen, 256 MiB en conjunto. Prioriza enlaces de imagen original y variantes de mayor resolución cuando están disponibles; solo descarga imágenes accesibles de la misma instalación Moodle o datos embebidos.
+- Operación de exportación explícita de solo lectura (sin llamadas de envío ni cambio de estado); no incluye recursos remotos automáticamente al abrir el HTML.
+- Los enlaces de actualización de esta edición apuntan a development. main permanece en 1.18.18. Pendiente de validación real en el campus y de impresión con lotes grandes.
+
 ## 1.18.18 — Versión estable consolidada (2026-12-12)
 
 Promoción de la rama de desarrollo a `main`, tras validación de uso por el autor. Se mantiene la rama de desarrollo para cambios futuros.
