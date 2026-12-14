@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.18.22 — Organización del módulo de correo y selección por personas (2026-12-14, desarrollo)
+
+- Conserva los controles y listado de la vista estable de gestión de correo (1.18.18) en una pestaña independiente.
+- Añade pestañas Exportar evidencias y Correo BCC; elimina el acceso independiente BCC del panel principal y reutiliza su flujo original de preparación de borrador y envío manual.
+- Evidencias: lista de interlocutores únicos por ID Moodle, con nombre, número de recibidos y enviados y número de aulas; no infiere roles.
+- Selección masiva de todas las personas del ámbito o de las visibles por búsqueda; exclusión individual y filtro de solo seleccionados. La selección por ID se mantiene al cambiar de pestaña, buscar y actualizar dentro del módulo.
+- Alcance de aula independiente de la gestión de correos. Exportación de recibidos de las personas seleccionadas y propios enviados a ellas, según el modo elegido.
+- Los enviados con destinatarios mixtos (seleccionados y excluidos) se omiten por defecto; opción explícita para incluirlos. Los vínculos no incorporan mensajes fuera del conjunto autorizado.
+- Se mantienen HTML/PDF e imágenes de hasta 64 MiB por archivo (32 MiB por defecto, 256 MiB totales).
+- Validación sintáctica y 14 comprobaciones de agrupación, deduplicación, selección y exclusiones; pendiente prueba de interfaz y exportación real en Moodle.
+
 ## 1.18.21 — Reconstrucción de evidencias de correo (2026-12-14, desarrollo)
 
 - Reconstruye los requisitos documentados de 1.18.19 y 1.18.20 sobre la base estable 1.18.18; sus fuentes originales no estaban disponibles.
